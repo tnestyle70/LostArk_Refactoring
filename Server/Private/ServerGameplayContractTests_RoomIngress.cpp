@@ -1,0 +1,962 @@
+﻿#include "ServerGameplayContractTests_Runner.h"
+#include "Server_Defines.h"
+#include "ServerGameplayContractTests.h"
+#include "ClientSession.h"
+#include "Gameplay/CombatCollisionContract.h"
+#include "GameRoom.h"
+#include "ServerApp.h"
+#include "ServerTriggerSystem.h"
+#include "WorldBootstrap.h"
+#include "WorldDestructionBootstrapContractTests.h"
+#include "Network/PacketReader.h"
+#include <Windows.h>
+#include <process.h>
+#include <cstdlib>
+
+using namespace LostArk::Shared;
+
+using namespace LostArk::Shared::CombatCollision;
+
+NS_BEGIN(LostArk::Server)
+
+struct CServerGameplayContractRunner::CRoomIngressChecks final
+{
+	// 새로 입장한 캐릭터의 장비는 내구도 100에서 시작한다.
+	// 뒤의 이월 시험에서 쓰는 손상된 장비와 구분할 기준이다.
+	static bool Check_Inventory(auto first, auto last)
+	{
+		for (auto it = first; it != last; ++it)
+		{
+			const auto& item = *it;
+
+			if (!(item.iDurabilityPercent == 100u))
+			{
+				return false;
+			}
+		}
+
+		return true;
+	}
+
+	// 귀환을 위해 준비한 장비는 내구도를 34로 줄여 둔다.
+	// 베른 도착 후보에 100이 돌아오면 기존 장비 대신 새 장비를 만든 것이다.
+	static bool Check_Inventory2(auto first, auto last)
+	{
+		for (auto it = first; it != last; ++it)
+		{
+			const auto& item = *it;
+
+			if (!(item.iDurabilityPercent == 34u))
+			{
+				return false;
+			}
+		}
+
+		return true;
+	}
+
+	// 전송할 스냅샷의 각 아이템에도 내구도 34가 실려야 한다.
+	// 서버 메모리만 맞고 수신 값이 초기화되는 경우를 따로 잡는다.
+	static bool Check_Items(auto first, auto last)
+	{
+		for (auto it = first; it != last; ++it)
+		{
+			const auto& item = *it;
+
+			if (!(item.iDurabilityPercent == 34u))
+			{
+				return false;
+			}
+		}
+
+		return true;
+	}
+
+	// 낡은 장비를 가진 캐릭터의 도착 후보도 따로 읽는다.
+	// 아이템 가운데 하나만 기본 내구도로 돌아가도 귀환 검사는 실패한다.
+	static bool Check_Inventory3(auto first, auto last)
+	{
+		for (auto it = first; it != last; ++it)
+		{
+			const auto& item = *it;
+
+			if (!(item.iDurabilityPercent == 34u))
+			{
+				return false;
+			}
+		}
+
+		return true;
+	}
+
+	// 각 피어의 송신 프레임과 대기 바이트를 함께 비운다.
+	// 다음 투표 시나리오가 앞선 응답을 이번 결과로 세지 않게 한다.
+	static void Clear_Frames(auto& peers)
+	{
+		for (const auto& peer : peers)
+		{
+			peer->m_OutboundFrames.clear();
+			peer->m_iQueuedOutboundBytes = 0u;
+		}
+	}
+
+	// 한 피어의 큐에는 여러 패킷이 섞인다.
+	// 관문 진행 패킷의 본문을 풀어 EXIT 투표가 닫혔고 네 명의 결과가 기대한 값인지 대조한다.
+	static bool Is_HasOutboundFramesMatch(auto& expected, const auto& frame)
+	{
+		if (frame.ePacketType != PACKET_TYPE::S2C_GATE_PROGRESS_STATE)
+		{
+			return false;
+		}
+
+		CPacketReader reader{span<const uint8_t>(frame.Bytes).subspan(PACKET_HEADER_BYTES)};
+		S2C_GATE_PROGRESS_STATE state;
+
+		return Read_Message(reader, state) && state.bClosed && state.eKind == GATE_PROGRESS_KIND::EXIT &&
+			   state.eResult == expected && state.iTotal == 4u;
+	}
+
+	// 다른 종류의 프레임이 먼저 있어도 뒤에 투표 결과가 있을 수 있다.
+	// 조건을 만족하는 프레임 하나가 이 피어가 응답을 받은 증거다.
+	static bool Has_OutboundFrames(auto& expected, auto first, auto last)
+	{
+		for (auto it = first; it != last; ++it)
+		{
+			const auto& frame = *it;
+
+			if (Is_HasOutboundFramesMatch(expected, frame))
+			{
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	// 방송 성공은 참여 피어 모두에게 같은 판정이 갔을 때만 인정한다.
+	// 한 명의 큐만 확인하면 누락된 수신자를 놓친다.
+	static bool All_Verdicts(auto& peers, const GATE_PROGRESS_VOTE_RESULT expected)
+	{
+		for (const auto& peer : peers)
+		{
+			if (!(CRoomIngressChecks::Has_OutboundFrames(
+					expected,
+					peer->m_OutboundFrames.begin(),
+					peer->m_OutboundFrames.end())))
+			{
+				return false;
+			}
+		}
+
+		return true;
+	}
+
+	// 아이템 ID가 같아도 장착 위치나 내구도가 초기화될 수 있다.
+	// 귀환 전후의 행을 맞춰 수량·슬롯·내구도까지 비교한다.
+	static bool Compare_CarriedInventory(auto first, auto last, auto other)
+	{
+		for (auto it = first; it != last; ++it, ++other)
+		{
+			const auto& a = *it;
+			const auto& b = *other;
+
+			if (!(a.strItemId == b.strItemId && a.iQuantity == b.iQuantity && a.eEquippedSlot == b.eEquippedSlot &&
+				  a.iDurabilityPercent == b.iDurabilityPercent))
+			{
+				return false;
+			}
+		}
+
+		return true;
+	}
+
+	static void Add_ReturnPlayer(
+		CGameRoom& room, const SESSION_ID sessionId, const PLAYER_ID playerId, const NET_ENTITY_ID entityId)
+	{
+		SERVER_PLAYER player{};
+		player.iSessionId = sessionId;
+		player.iPlayerId = playerId;
+		player.iNetEntityId = entityId;
+		player.eCharacterClass = CHARACTER_CLASS_ID::ARTIST;
+		player.strNickName = "RaidClearReturnFixture";
+		player.iCurrentHp = 100u;
+		player.iMaximumHp = 100u;
+		player.isCombatReady = true;
+		room.m_Players.emplace(playerId, player);
+		room.m_PlayerIdBySessionId.emplace(sessionId, playerId);
+		room.m_PlayerIdByEntityId.emplace(entityId, playerId);
+	}
+
+	static auto Hits_SixDirections(const LostArk::Shared::CombatCollision::BODY_CIRCLE_XZ& body)
+	{
+		return Circle_IntersectsSixDirections(body, 0.f, 0.f, 0.f, 1.f, 6.f, 0.5f);
+	}
+};
+
+using CRoomIngressChecks = CServerGameplayContractRunner::CRoomIngressChecks;
+
+// 검사 호출 · main(Main.cpp)
+int CServerGameplayContractRunner::Run_NpcRaidReturn()
+{
+	TESTS tests;
+
+	// 발탄과 쿠크마다 출발 방·베른 도착 방을 새로 만든다.
+	// 한 레이드의 퇴장 상태가 다른 레이드의 입장 조건에 섞이지 않게 한다.
+	for (const auto world : {WORLD_ID::VALTAN_ARENA, WORLD_ID::KOUKUSAYDON_ARENA})
+	{
+		auto raid = make_unique<CGameRoom>(world);
+		auto bern = make_unique<CGameRoom>(WORLD_ID::BERN);
+		tests.Require(raid->Is_Ready() && bern->Is_Ready(), "Load real raid and Bern navigation/catalogs");
+		SESSION_ID sid = 88000u;
+
+		for (const char* guideId : {"npc.bern.beda.guide", "npc.bern.aylara"})
+		{
+			auto session = std::make_shared<CClientSession>(
+				++sid,
+				INVALID_SOCKET,
+				CClientSession::FRAME_HANDLER{},
+				CClientSession::CLOSED_HANDLER{});
+			C2S_ENTER_WORLD enter{};
+			enter.iProtocolVersion = NETWORK_PROTOCOL_VERSION;
+			enter.eWorldId = world;
+			enter.eCharacterClass = CHARACTER_CLASS_ID::ARTIST;
+			enter.strNickName = "NpcRaidReturn";
+			CGameRoom::STAGED_PLAYER_ENTRY entry{};
+			SESSION_DIAGNOSTIC_REASON reason{};
+			string status;
+			const bool admitted = raid->Stage_PlayerEntry(
+				session,
+				enter,
+				{},
+				entry,
+				reason,
+				status,
+				{},
+				{},
+				INVALID_HONOR_TITLE_ID,
+				guideId);
+
+			tests.Require(
+				admitted && entry.Player.strRaidReturnNpcPlacementId == guideId,
+				"Raid admission retains the exact source NPC for each player");
+
+			if (!admitted)
+			{
+				continue;
+			}
+
+			tests.Require(
+				CRoomIngressChecks::Check_Inventory(entry.Player.Inventory.begin(), entry.Player.Inventory.end()) &&
+					entry.Player.iDurabilityWearCursor == 0u,
+				"Fresh session admission starts with repaired equipment");
+
+			for (auto& item : entry.Player.Inventory)
+			{
+				item.iDurabilityPercent = 34u;
+			}
+
+			entry.Player.iVoiceType = 6u;
+			raid->m_Players.emplace(entry.Player.iPlayerId, entry.Player);
+			raid->m_PlayerIdBySessionId.emplace(sid, entry.Player.iPlayerId);
+			raid->m_bValtanRaidCleared = true;
+			raid->m_GateProgress.iClearedMask = 0xffu;
+			raid->m_PendingWorldTransfers.clear();
+			C2S_RETURN_TO_BERN request{};
+			request.iRequestSequence = 1u;
+			raid->Handle_ReturnToBern(sid, request);
+
+			const bool routed = raid->m_PendingWorldTransfers.size() == 1u &&
+								raid->m_PendingWorldTransfers.front().strSpawnPlacementOverrideId == guideId;
+
+			tests.Require(routed, "Valtan and Kouku completion return to the recorded guide, not a fixed guide");
+			enter.eWorldId = WORLD_ID::BERN;
+
+			if (routed)
+			{
+				enter.iVoiceType = raid->m_PendingWorldTransfers.front().iVoiceType;
+			}
+
+			CGameRoom::STAGED_PLAYER_ENTRY landing{};
+			const bool landed = routed && bern->Stage_PlayerEntry(
+											  session,
+											  enter,
+											  {},
+											  landing,
+											  reason,
+											  status,
+											  raid->m_PendingWorldTransfers.front().strSpawnPlacementOverrideId,
+											  raid->m_PendingWorldTransfers.front().CarriedInventory,
+											  raid->m_PendingWorldTransfers.front().iHonorTitleId,
+											  {},
+											  raid->m_PendingWorldTransfers.front().CarriedPurse);
+
+			tests.Require(
+				landed &&
+					CRoomIngressChecks::Check_Inventory2(
+						landing.Player.Inventory.begin(),
+						landing.Player.Inventory.end()) &&
+					landing.Player.iVoiceType == 6u && !landing.Player.bDurabilityDirty,
+				"Raid return keeps each piece's wear and the chosen voice");
+
+			if (landed)
+			{
+				const bool framesBuilt = bern->Build_PlayerEntryFrames(
+					landing,
+					span<const CGameRoom::STAGED_PLAYER_ENTRY>{&landing, 1u},
+					status);
+				bool publishedWear = false;
+
+				for (const auto& frame : landing.Frames)
+				{
+					if (frame.ePacketType != PACKET_TYPE::S2C_INVENTORY_SNAPSHOT)
+					{
+						continue;
+					}
+
+					CPacketReader reader{frame.Payload};
+					S2C_INVENTORY_SNAPSHOT snapshot;
+
+					publishedWear = Read_Message(reader, snapshot) &&
+									CRoomIngressChecks::Check_Items(snapshot.Items.begin(), snapshot.Items.end());
+				}
+
+				tests.Require(
+					framesBuilt && publishedWear,
+					"Admission publishes carried wear in its initial inventory snapshot");
+
+				/* Wear lands on a worn piece of gear only: with nothing worn nothing wears, and a worn
+				   piece loses exactly the asked percent. */
+				for (auto& item : landing.Player.Inventory)
+				{
+					item.eEquippedSlot = EQUIPMENT_SLOT::NONE;
+				}
+
+				landing.Player.bDurabilityDirty = false;
+				landing.Player.Wear_Durability(1u);
+
+				tests.Require(
+					!landing.Player.bDurabilityDirty && CRoomIngressChecks::Check_Inventory3(
+															landing.Player.Inventory.begin(),
+															landing.Player.Inventory.end()),
+					"Gear that is not worn takes no wear");
+				INVENTORY_ITEM_SNAPSHOT probe{};
+				probe.strItemId = "WEAR_PROBE";
+				probe.iQuantity = 1u;
+				probe.eEquippedSlot = EQUIPMENT_SLOT::WEAPON;
+				probe.iDurabilityPercent = 50u;
+				landing.Player.Inventory.push_back(probe);
+				landing.Player.Wear_Durability(1u);
+				tests.Require(
+					landing.Player.bDurabilityDirty && landing.Player.Inventory.back().iDurabilityPercent == 49u,
+					"A hit wears the worn piece by the asked percent");
+			}
+
+			const auto* guide = bern->Find_Placement(guideId);
+			const float dx = guide ? landing.Player.fPositionX - guide->fPositionX : 1000.f;
+			const float dz = guide ? landing.Player.fPositionZ - guide->fPositionZ : 1000.f;
+			tests.Require(
+				landed && dx * dx + dz * dz < 16.f && std::abs(landing.Player.fPositionY - guide->fPositionY) < 3.f &&
+					landing.Player.strRaidReturnNpcPlacementId.empty(),
+				"Return resolves navigable ground near the correct NPC and clears raid visit state");
+
+			if (landed)
+			{
+				std::cout << guideId << " landing " << landing.Player.fPositionX << ',' << landing.Player.fPositionY
+						  << ',' << landing.Player.fPositionZ << '\n';
+			}
+
+			raid->m_GateProgress.iCurrentGate = world == WORLD_ID::KOUKUSAYDON_ARENA ? 4u : 2u;
+			raid->m_GateProgress.iProposalId = 41u;
+			raid->m_GateProgress.Voters = {entry.Player.iPlayerId};
+			raid->m_KoukuRaid.Get_Run().State.iRunEpoch = 51u;
+			raid->m_KoukuRaid.Get_Run().State.ePhase = KOUKUSAYDON_RAID_PHASE::COMPLETE;
+			raid->m_KoukuMario.Reset_Balls(1);
+			raid->m_KoukuMario.Pop_Balls(1, 3u);
+
+			const auto occupiedGate = raid->m_GateProgress.iCurrentGate;
+			tests.Require(
+				raid->Reset_ReplayableArenaWhenEmpty() && raid->m_GateProgress.iCurrentGate == occupiedGate &&
+					raid->m_GateProgress.iClearedMask == 0xffu && raid->m_Players.size() == 1u,
+				"An occupied raid keeps its current gate, clear state and admitted participant");
+			raid->Leave(sid, PLAYER_DESPAWN_REASON::LEVEL_CHANGED, false);
+			tests.Require(
+				raid->Is_Ready() && raid->m_Players.empty() && !raid->m_GateProgress.iCurrentGate &&
+					!raid->m_GateProgress.iClearedMask && !raid->m_GateProgress.iProposalId &&
+					raid->m_GateProgress.Voters.empty() &&
+					(world != WORLD_ID::VALTAN_ARENA || !raid->m_bValtanRaidCleared) &&
+					(world != WORLD_ID::KOUKUSAYDON_ARENA ||
+					 (!raid->m_KoukuRaid.Get_Run().State.iRunEpoch && !raid->m_KoukuMario.Get_PoppedMask(1))),
+				"Last departure resets raid gates, votes, completion and Mario state before re-entry");
+			enter.eWorldId = world;
+			// 복귀 NPC의 ID만 유효하지 않게 한 채 입장을 준비한다.
+			// 거부와 함께 임시 입장 상태가 남지 않는지 확인해 다음 정상 복귀가 막히는 경우를 찾는다.
+			tests.Require(
+				!raid->Stage_PlayerEntry(
+					session,
+					enter,
+					{},
+					entry,
+					reason,
+					status,
+					{},
+					{},
+					INVALID_HONOR_TITLE_ID,
+					"npc.invalid"),
+				"Reject unknown return NPC without partial admission");
+		}
+	}
+
+	{
+		auto raid = make_unique<CGameRoom>(WORLD_ID::KOUKUSAYDON_ARENA);
+		vector<shared_ptr<CClientSession>> peers;
+		bool ready = raid->Is_Ready();
+
+		for (unsigned index = 0; index < 4u && ready; ++index)
+		{
+			auto peer = std::make_shared<CClientSession>(
+				95000u + index,
+				INVALID_SOCKET,
+				CClientSession::FRAME_HANDLER{},
+				CClientSession::CLOSED_HANDLER{});
+
+			peer->m_isSendRunning.store(true);
+			raid->Handle_Register(peer);
+			C2S_ENTER_WORLD enter;
+			enter.eWorldId = WORLD_ID::KOUKUSAYDON_ARENA;
+			enter.eCharacterClass = CHARACTER_CLASS_ID::WARLORD;
+			enter.strNickName = "ExitVote" + std::to_string(index);
+			ready = raid->Join(peer->Get_SessionId(), enter);
+			peers.push_back(peer);
+		}
+
+		if (ready)
+		{
+			const auto& leader = raid->m_Players.at(peers.front()->Get_PlayerId());
+
+			for (unsigned index = 1; index < peers.size(); ++index)
+			{
+				C2S_PARTY_INVITE invite;
+				invite.iRequestSequence = index;
+				invite.iTargetNetEntityId = raid->m_Players.at(peers[index]->Get_PlayerId()).iNetEntityId;
+				raid->Handle_PartyInvite(leader.iSessionId, invite);
+				C2S_PARTY_INVITE_RESPOND reply;
+				reply.iRequestSequence = index;
+				reply.iFromNetEntityId = leader.iNetEntityId;
+				reply.bAccepted = true;
+				raid->Handle_PartyInviteRespond(peers[index]->Get_SessionId(), reply);
+			}
+
+			ready = raid->m_PartyMembersByPartyId.size() == 1u &&
+					raid->m_PartyMembersByPartyId.begin()->second.size() == 4u;
+		}
+
+		tests.Require(ready, "Kouku EXIT fixture uses four actual admissions and accepted party invitations");
+
+		if (ready)
+		{
+			for (unsigned index = 0; index < peers.size(); ++index)
+			{
+				auto& player = raid->m_Players.at(peers[index]->Get_PlayerId());
+				player.strRaidReturnNpcPlacementId = index % 2u ? "npc.bern.aylara" : "npc.bern.beda.guide";
+				player.Purse.iSilver = 1000u + index;
+				player.Purse.iGold = 100u + index;
+				player.iHonorTitleId = 30001u;
+
+				for (auto& item : player.Inventory)
+				{
+					item.iDurabilityPercent = static_cast<uint8_t>(50u + index);
+				}
+
+				player.iVoiceType = static_cast<uint8_t>(index + 2u);
+			}
+
+			C2S_GATE_PROGRESS_PROPOSE proposal;
+			proposal.iRequestSequence = 10u;
+			proposal.eWorldId = WORLD_ID::KOUKUSAYDON_ARENA;
+			proposal.eKind = GATE_PROGRESS_KIND::EXIT;
+			raid->Handle_GateProgressPropose(peers[1]->Get_SessionId(), proposal);
+			tests.Require(
+				!raid->m_GateProgress.iProposalId && raid->m_PendingWorldTransfers.empty(),
+				"A non-leader cannot initiate the party EXIT vote");
+			CRoomIngressChecks::Clear_Frames(peers);
+			raid->Handle_GateProgressPropose(peers[0]->Get_SessionId(), proposal);
+
+			const auto declinedId = raid->m_GateProgress.iProposalId;
+			C2S_GATE_PROGRESS_RESPOND response;
+			response.iRequestSequence = 11u;
+			response.iProposalId = declinedId + 1u;
+			response.bAccepted = true;
+			raid->Handle_GateProgressRespond(peers[1]->Get_SessionId(), response);
+			tests.Require(
+				declinedId && raid->m_GateProgress.Accepted.size() == 1u && raid->m_PendingWorldTransfers.empty(),
+				"A stale proposal response cannot contribute consent or begin any transfer");
+			response.iProposalId = declinedId;
+			response.bAccepted = false;
+			raid->Handle_GateProgressRespond(peers[1]->Get_SessionId(), response);
+			tests.Require(
+				!raid->m_GateProgress.iProposalId && raid->m_PendingWorldTransfers.empty() &&
+					raid->m_Players.size() == 4u &&
+					CRoomIngressChecks::All_Verdicts(peers, GATE_PROGRESS_VOTE_RESULT::DECLINED),
+				"Declined EXIT preserves all four players and reports the same result to every participant");
+			CRoomIngressChecks::Clear_Frames(peers);
+			++proposal.iRequestSequence;
+			raid->Handle_GateProgressPropose(peers[0]->Get_SessionId(), proposal);
+			response.iProposalId = raid->m_GateProgress.iProposalId;
+			response.bAccepted = true;
+
+			for (unsigned index = 1; index < peers.size(); ++index)
+			{
+				raid->Handle_GateProgressRespond(peers[index]->Get_SessionId(), response);
+
+				if (index + 1u < peers.size())
+				{
+					tests.Require(
+						raid->m_PendingWorldTransfers.empty(),
+						"EXIT waits for the last human's consent before staging a return");
+				}
+			}
+
+			bool carried = raid->m_PendingWorldTransfers.size() == 4u &&
+						   CRoomIngressChecks::All_Verdicts(peers, GATE_PROGRESS_VOTE_RESULT::ALL_ACCEPTED);
+
+			for (const auto& transfer : raid->m_PendingWorldTransfers)
+			{
+				const auto& player = raid->m_Players.at(raid->m_PlayerIdBySessionId.at(transfer.iSessionId));
+
+				carried &= transfer.eTargetWorldId == WORLD_ID::BERN && transfer.strNickName == player.strNickName &&
+						   transfer.strSpawnPlacementOverrideId == player.strRaidReturnNpcPlacementId &&
+						   transfer.iVoiceType == player.iVoiceType &&
+						   transfer.CarriedPurse.iSilver == player.Purse.iSilver &&
+						   transfer.CarriedPurse.iGold == player.Purse.iGold &&
+						   transfer.iHonorTitleId == player.iHonorTitleId &&
+						   transfer.CarriedInventory.size() == player.Inventory.size() &&
+						   CRoomIngressChecks::Compare_CarriedInventory(
+							   transfer.CarriedInventory.begin(),
+							   transfer.CarriedInventory.end(),
+							   player.Inventory.begin());
+			}
+
+			tests.Require(
+				carried && raid->m_Players.size() == 4u,
+				"Unanimous EXIT stages each player's exact NPC, equipment, inventory, purse and title before source removal");
+			raid->Handle_GateProgressRespond(peers.back()->Get_SessionId(), response);
+			tests.Require(
+				raid->m_PendingWorldTransfers.size() == 4u,
+				"Repeated final EXIT response cannot enqueue duplicate returns");
+		}
+
+		for (const auto& peer : peers)
+		{
+			peer->Request_Close();
+		}
+	}
+	std::cout << "failures : " << tests.failures << '\n';
+
+	return tests.failures ? 1 : 0;
+}
+
+// 검사 호출 · CServerGameplayContractRunner::Run(ServerGameplayContractTests_Runner.cpp)
+void CServerGameplayContractRunner::Run_RoomIngress(TESTS& tests)
+{
+	{
+		/* 큰 테스트 room 상태를 호출 stack에 쌓지 않도록 unique_ptr로 heap에 둔다. */
+		auto roomStorage = make_unique<CGameRoom>(WORLD_ID::TRAINING_GROUND);
+		CGameRoom& room = *roomStorage;
+
+		// 이동처럼 유실을 허용하는 입력부터 한도까지 쌓는다.
+		// 다음 이동의 유실과 신뢰성 있는 명령의 거부를 서로 다른 결과로 확인하기 위한 준비다.
+		bool admittedBestEffort = room.Is_Ready();
+
+		for (size_t index = 0u; index < CGameRoom::MAX_BEST_EFFORT_COMMAND_COUNT; ++index)
+		{
+			ROOM_COMMAND command{};
+			auto& commandPayload = command.Set_Message(C2S_MOVE{});
+			command.iSessionId = static_cast<SESSION_ID>(index + 1u);
+			commandPayload.iClientSequence = 1u;
+
+			const bool accepted = room.Enqueue(std::move(command));
+			admittedBestEffort = admittedBestEffort && accepted;
+
+			if (!accepted)
+			{
+				break;
+			}
+		}
+
+		ROOM_COMMAND droppedMove{};
+		auto& droppedMovePayload = droppedMove.Set_Message(C2S_MOVE{});
+		droppedMove.iSessionId = 5000u;
+		droppedMovePayload.iClientSequence = 1u;
+
+		const ROOM_COMMAND_ENQUEUE_RESULT bestEffortDropResult = room.Enqueue_Detailed(std::move(droppedMove));
+		const bool bestEffortDropWasNonFatal = ROOM_COMMAND_ENQUEUE_RESULT::DROPPED_BEST_EFFORT == bestEffortDropResult;
+
+		bool admittedReliableReserve = true;
+
+		while (room.m_InboundCommands.size() < CGameRoom::MAX_RELIABLE_COMMAND_COUNT)
+		{
+			ROOM_COMMAND command{};
+			auto& commandPayload = command.Set_Message(C2S_USE_SKILL{});
+			command.iSessionId = static_cast<SESSION_ID>(room.m_InboundCommands.size() + 10000u);
+			commandPayload.iClientSequence = 1u;
+			commandPayload.iSkillId = 34010u;
+
+			const bool accepted = room.Enqueue(std::move(command));
+			admittedReliableReserve = admittedReliableReserve && accepted;
+
+			if (!accepted)
+			{
+				break;
+			}
+		}
+
+		ROOM_COMMAND rejectedReliable{};
+		auto& rejectedReliablePayload = rejectedReliable.Set_Message(C2S_USE_SKILL{});
+		rejectedReliable.iSessionId = 20000u;
+		rejectedReliablePayload.iClientSequence = 1u;
+		rejectedReliablePayload.iSkillId = 34010u;
+
+		const ROOM_COMMAND_ENQUEUE_RESULT reliableRejectResult = room.Enqueue_Detailed(std::move(rejectedReliable));
+		const bool reliableRejectedWithoutMutation =
+			ROOM_COMMAND_ENQUEUE_RESULT::REJECTED_RELIABLE_CAPACITY == reliableRejectResult &&
+			CGameRoom::MAX_RELIABLE_COMMAND_COUNT == room.m_InboundCommands.size();
+
+		SERVER_PLAYER cleanupPlayer{};
+		cleanupPlayer.iSessionId = 40000u;
+		cleanupPlayer.iPlayerId = 40000u;
+		cleanupPlayer.iNetEntityId = 40000u;
+		cleanupPlayer.eCharacterClass = CHARACTER_CLASS_ID::ARTIST;
+		cleanupPlayer.iCurrentHp = 100u;
+		cleanupPlayer.iMaximumHp = 100u;
+		room.m_Players.emplace(cleanupPlayer.iPlayerId, cleanupPlayer);
+		room.m_PlayerIdBySessionId.emplace(cleanupPlayer.iSessionId, cleanupPlayer.iPlayerId);
+		room.m_PlayerIdByEntityId.emplace(cleanupPlayer.iNetEntityId, cleanupPlayer.iPlayerId);
+
+		ROOM_COMMAND cleanup{cleanupPlayer.iSessionId, ROOM_LEAVE{PLAYER_DESPAWN_REASON::DISCONNECTED}};
+		const bool cleanupAcceptedAtReliableHardCap = room.Enqueue(std::move(cleanup));
+		ROOM_COMMAND duplicateCleanup{cleanupPlayer.iSessionId, ROOM_LEAVE{PLAYER_DESPAWN_REASON::LEVEL_CHANGED}};
+		const bool duplicateCleanupDeduplicated =
+			ROOM_COMMAND_ENQUEUE_RESULT::DEDUPLICATED_CLEANUP == room.Enqueue_Detailed(std::move(duplicateCleanup));
+		const bool cleanupWasSeparated = CGameRoom::MAX_RELIABLE_COMMAND_COUNT == room.m_InboundCommands.size() &&
+										 1u == room.m_CleanupCommands.size() &&
+										 1u == room.m_QueuedCleanupSessionIds.size();
+
+		room.Tick(1.f / 30.f);
+
+		const SERVER_ROOM_PERFORMANCE_METRICS metrics = room.Get_PerformanceMetrics();
+		const bool cleanupDrainedBeforeBoundedIngress =
+			!room.m_Players.contains(cleanupPlayer.iPlayerId) &&
+			!room.m_PlayerIdBySessionId.contains(cleanupPlayer.iSessionId) &&
+			!room.m_PlayerIdByEntityId.contains(cleanupPlayer.iNetEntityId) && room.m_CleanupCommands.empty() &&
+			room.m_QueuedCleanupSessionIds.empty() &&
+			CGameRoom::MAX_RELIABLE_COMMAND_COUNT - CGameRoom::MAX_COMMANDS_DRAINED_PER_TICK ==
+				room.m_InboundCommands.size();
+
+		tests.Require(
+			admittedBestEffort && bestEffortDropWasNonFatal && admittedReliableReserve &&
+				reliableRejectedWithoutMutation && cleanupAcceptedAtReliableHardCap && duplicateCleanupDeduplicated &&
+				cleanupWasSeparated && cleanupDrainedBeforeBoundedIngress &&
+				1u == metrics.iDroppedBestEffortCommandCount && 1u == metrics.iRejectedReliableCommandCount &&
+				0u == metrics.iRejectedCleanupCommandCount && 1u == metrics.iDeduplicatedCleanupCommandCount &&
+				1u == metrics.iCleanupIngressHighWatermark && 1u == metrics.iLastCleanupIngressDepth &&
+				1u == metrics.iLastDrainedCleanupCommandCount && 0u == metrics.iLastRemainingCleanupCommandCount &&
+				CGameRoom::MAX_RELIABLE_COMMAND_COUNT == metrics.iIngressHighWatermark,
+			"Keep reliable ingress bounded while accepting, deduplicating, and priority-draining cleanup at hard cap");
+	}
+	{
+		CServerApp app;
+		auto sourceSimulation = std::make_shared<CGameRoom>(WORLD_ID::BERN);
+		auto targetSimulation = std::make_shared<CGameRoom>(WORLD_ID::VALTAN_ARENA);
+		constexpr SESSION_ID transferSessionId = 41000u;
+		auto session = std::make_shared<CClientSession>(
+			transferSessionId,
+			INVALID_SOCKET,
+			CClientSession::FRAME_HANDLER{},
+			CClientSession::CLOSED_HANDLER{});
+
+		app.m_SessionManager.m_Sessions.emplace(transferSessionId, session);
+		app.m_Rooms.m_SharedGameRooms.emplace(WORLD_ID::BERN, sourceSimulation);
+		app.m_Rooms.m_SharedGameRooms.emplace(WORLD_ID::VALTAN_ARENA, targetSimulation);
+		CSession_Manager::SESSION_GAMEPLAY_BINDING binding{};
+		binding.eWorldId = WORLD_ID::BERN;
+		binding.pSimulation = sourceSimulation;
+		app.m_SessionManager.m_GameplayBindingBySessionId.emplace(transferSessionId, binding);
+
+		bool filledTargetIngress = targetSimulation->Is_Ready();
+
+		for (size_t index = 0u; index + 1u < CGameRoom::MAX_RELIABLE_COMMAND_COUNT; ++index)
+		{
+			ROOM_COMMAND command{};
+			auto& commandPayload = command.Set_Message(C2S_USE_SKILL{});
+			command.iSessionId = static_cast<SESSION_ID>(50000u + index);
+			commandPayload.iClientSequence = 1u;
+			commandPayload.iSkillId = 34010u;
+			filledTargetIngress = filledTargetIngress && targetSimulation->Enqueue(std::move(command));
+		}
+
+		SERVER_WORLD_TRANSFER_REQUEST transfer{};
+		transfer.iSessionId = transferSessionId;
+		transfer.eTargetWorldId = WORLD_ID::VALTAN_ARENA;
+		transfer.eCharacterClass = CHARACTER_CLASS_ID::ARTIST;
+		transfer.strNickName = "TransferRollbackFixture";
+		sourceSimulation->m_PendingWorldTransfers.push_back(transfer);
+		app.m_Rooms.Handle_WorldTransfers(sourceSimulation);
+
+		const CLIENT_SESSION_CLOSE_DIAGNOSTIC diagnostic = session->Get_CloseDiagnostic();
+
+		const bool rollbackGuaranteed =
+			SESSION_DIAGNOSTIC_REASON::SERVER_ROOM_INGRESS_OVERFLOW == diagnostic.eReason &&
+			WSAENOBUFS == diagnostic.iNativeErrorCode &&
+			string::npos != diagnostic.strContext.find("stage=target-enter-ingress") &&
+			string::npos != diagnostic.strContext.find("rollbackCleanupRequired=true") &&
+			string::npos != diagnostic.strContext.find("rollbackCleanupEnqueued=true") &&
+			1u == targetSimulation->m_CleanupCommands.size() &&
+			transferSessionId == targetSimulation->m_CleanupCommands.front().iSessionId &&
+			PLAYER_DESPAWN_REASON::LEVEL_CHANGED ==
+				targetSimulation->m_CleanupCommands.front().Get_Message<ROOM_LEAVE>().eReason &&
+			(std::ranges::find(targetSimulation->m_InboundCommands, transferSessionId, &ROOM_COMMAND::iSessionId) ==
+			 targetSimulation->m_InboundCommands.end());
+		ROOM_COMMAND commandAfterCleanup{};
+		auto& commandAfterCleanupPayload = commandAfterCleanup.Set_Message(C2S_USE_SKILL{});
+		commandAfterCleanup.iSessionId = transferSessionId;
+		commandAfterCleanupPayload.iClientSequence = 2u;
+		commandAfterCleanupPayload.iSkillId = 34010u;
+
+		const bool commandRejectedBehindCleanup = !targetSimulation->Enqueue(std::move(commandAfterCleanup));
+		targetSimulation->Tick(1.f / 30.f);
+		// 도착 방의 입력 대기열을 채워 전송을 실패시킨다.
+		// 실패 사유가 정확한지와 도착 쪽에 남은 임시 상태가 정리되는지를 함께 확인한다.
+		tests.Require(
+			filledTargetIngress && rollbackGuaranteed && commandRejectedBehindCleanup &&
+				targetSimulation->m_CleanupCommands.empty() && targetSimulation->m_QueuedCleanupSessionIds.empty() &&
+				app.m_SessionManager.m_GameplayBindingBySessionId.contains(transferSessionId) &&
+				app.m_SessionManager.m_GameplayBindingBySessionId.at(transferSessionId).pSimulation == sourceSimulation,
+			"Classify transfer ingress failure and guarantee target rollback cleanup");
+	}
+	{
+		constexpr const char* RAID_CLEAR_TEST_MODE_ENV = "LOSTARK_RAID_CLEAR_TEST_MODE";
+		char* previousValue = nullptr;
+		size_t previousValueLength = 0u;
+		const bool hadPreviousValue =
+			0 == _dupenv_s(&previousValue, &previousValueLength, RAID_CLEAR_TEST_MODE_ENV) && nullptr != previousValue;
+		const string savedValue = hadPreviousValue ? previousValue : "";
+		std::free(previousValue);
+		(void)_putenv_s(RAID_CLEAR_TEST_MODE_ENV, "");
+
+		/* 큰 테스트 room 상태를 호출 stack에 쌓지 않도록 unique_ptr로 heap에 둔다. */
+		auto roomStorage = make_unique<CGameRoom>(WORLD_ID::VALTAN_ARENA);
+		CGameRoom& room = *roomStorage;
+		constexpr SESSION_ID RETURN_SESSION = 42000u;
+		CRoomIngressChecks::Add_ReturnPlayer(room, RETURN_SESSION, 42001u, 42002u);
+
+		const bool encounterActivated = room.Activate_Encounter("boss.valtan.center");
+		C2S_RETURN_TO_BERN request{};
+		request.iRequestSequence = 1u;
+		room.Handle_ReturnToBern(RETURN_SESSION, request);
+
+		const bool rejectedBeforeClear = room.m_PendingWorldTransfers.empty();
+
+		auto primaryBoss = room.m_WorldEntities.begin();
+
+		for (; primaryBoss != room.m_WorldEntities.end(); ++primaryBoss)
+		{
+			const SERVER_WORLD_ENTITY& entity = *primaryBoss;
+
+			if (WORLD_BOOTSTRAP_KIND::BOSS == entity.eKind && INVALID_NET_ENTITY_ID == entity.iOwnerBossNetEntityId &&
+				"BOSS_VALTAN" == entity.strArchetypeId && "boss.valtan.center" == entity.strPlacementId)
+			{
+				break;
+			}
+		}
+
+		const bool foundPrimaryBoss = primaryBoss != room.m_WorldEntities.end();
+
+		if (foundPrimaryBoss)
+		{
+			primaryBoss->iCurrentHp = 0u;
+			primaryBoss->eAction = SERVER_ENTITY_ACTION::DEAD;
+			room.Update_WorldEntities(1.f / 30.f);
+		}
+
+		request.iRequestSequence = 2u;
+		room.Handle_ReturnToBern(RETURN_SESSION, request);
+
+		const bool acceptedAfterClear =
+			room.m_bValtanRaidCleared && 1u == room.m_PendingWorldTransfers.size() &&
+			WORLD_ID::BERN == room.m_PendingWorldTransfers.front().eTargetWorldId &&
+			"npc.bern.beda.guide" == room.m_PendingWorldTransfers.front().strSpawnPlacementOverrideId;
+
+		/* 큰 테스트 room 상태를 호출 stack에 쌓지 않도록 unique_ptr로 heap에 둔다. */
+		auto previewRoomStorage = make_unique<CGameRoom>(WORLD_ID::VALTAN_ARENA);
+		CGameRoom& previewRoom = *previewRoomStorage;
+		constexpr SESSION_ID PREVIEW_SESSION = 42100u;
+		CRoomIngressChecks::Add_ReturnPlayer(previewRoom, PREVIEW_SESSION, 42101u, 42102u);
+		(void)_putenv_s(RAID_CLEAR_TEST_MODE_ENV, "1");
+		request.iRequestSequence = 1u;
+		previewRoom.Handle_ReturnToBern(PREVIEW_SESSION, request);
+
+		const bool explicitTestModeAccepted = 1u == previewRoom.m_PendingWorldTransfers.size();
+
+		(void)_putenv_s(RAID_CLEAR_TEST_MODE_ENV, hadPreviousValue ? savedValue.c_str() : "");
+		tests.Require(
+			room.Is_Ready() && encounterActivated && rejectedBeforeClear && foundPrimaryBoss && acceptedAfterClear,
+			"Authorize Return to Bern only after the primary Product Valtan clear");
+		tests.Require(
+			previewRoom.Is_Ready() && explicitTestModeAccepted,
+			"Allow an explicit Release Raid Clear test mode to exercise the Return button");
+	}
+	{
+		/* 큰 테스트 room 상태를 호출 stack에 쌓지 않도록 unique_ptr로 heap에 둔다. */
+		auto roomStorage = make_unique<CGameRoom>(WORLD_ID::TRAINING_GROUND);
+		CGameRoom& room = *roomStorage;
+		const size_t commandCount = CGameRoom::MAX_COMMANDS_DRAINED_PER_TICK + 5u;
+		bool enqueued = room.Is_Ready();
+
+		for (size_t index = 0u; index < commandCount; ++index)
+		{
+			ROOM_COMMAND command{};
+			auto& commandPayload = command.Set_Message(C2S_USE_SKILL{});
+			command.iSessionId = static_cast<SESSION_ID>(50000u + index);
+			commandPayload.iClientSequence = 1u;
+			commandPayload.iSkillId = 34010u;
+
+			const bool accepted = room.Enqueue(std::move(command));
+			enqueued = enqueued && accepted;
+
+			if (!accepted)
+			{
+				break;
+			}
+		}
+
+		room.Tick(1.f / 30.f);
+
+		const SERVER_ROOM_PERFORMANCE_METRICS firstTickMetrics = room.Get_PerformanceMetrics();
+		const bool retainedFifoTail = 5u == room.m_InboundCommands.size() &&
+									  static_cast<SESSION_ID>(50000u + CGameRoom::MAX_COMMANDS_DRAINED_PER_TICK) ==
+										  room.m_InboundCommands.front().iSessionId;
+
+		room.Tick(1.f / 30.f);
+
+		const SERVER_ROOM_PERFORMANCE_METRICS secondTickMetrics = room.Get_PerformanceMetrics();
+
+		SERVER_PLAYER player{};
+		player.iSessionId = 60000u;
+		player.iPlayerId = 60000u;
+		player.iNetEntityId = 60000u;
+		player.eCharacterClass = CHARACTER_CLASS_ID::ARTIST;
+		room.m_Players.emplace(player.iPlayerId, player);
+		room.Broadcast_WorldSnapshot();
+
+		const SERVER_ROOM_PERFORMANCE_METRICS snapshotMetrics = room.Get_PerformanceMetrics();
+		tests.Require(
+			enqueued && retainedFifoTail && commandCount == firstTickMetrics.iLastIngressDepth &&
+				CGameRoom::MAX_COMMANDS_DRAINED_PER_TICK == firstTickMetrics.iLastDrainedCommandCount &&
+				5u == firstTickMetrics.iLastRemainingCommandCount && 1u == firstTickMetrics.iDrainLimitedTickCount &&
+				5u == secondTickMetrics.iLastIngressDepth && 5u == secondTickMetrics.iLastDrainedCommandCount &&
+				0u == secondTickMetrics.iLastRemainingCommandCount && 2u == secondTickMetrics.iTickCount &&
+				1u == snapshotMetrics.iSnapshotEncodeCount && 0u == snapshotMetrics.iSnapshotEncodeFailureCount &&
+				1u == snapshotMetrics.iSnapshotEnqueueBatchCount && 0u == snapshotMetrics.iSnapshotRecipientCount,
+			"Drain a deterministic FIFO prefix per tick and record tick, ingress, encode, and enqueue metrics");
+	}
+	{
+		const CIRCLE_XZ circle{0.f, 0.f, 2.f};
+		const BODY_CIRCLE_XZ tangentCircle{3.f, 0.f, 1.f};
+		const BODY_CIRCLE_XZ missedCircle{3.001f, 0.f, 1.f};
+		tests.Require(
+			Circles_Overlap(circle, tangentCircle) && !Circles_Overlap(circle, missedCircle),
+			"Treat circle tangency as contact and reject a separated circle");
+
+		const BODY_CIRCLE_XZ innerRingTangent{2.f, 0.f, 1.f};
+		const BODY_CIRCLE_XZ insideRingHole{1.9f, 0.f, 1.f};
+		const BODY_CIRCLE_XZ outerRingTangent{6.f, 0.f, 1.f};
+		const BODY_CIRCLE_XZ outsideRing{6.001f, 0.f, 1.f};
+		tests.Require(
+			Circle_IntersectsRing(innerRingTangent, 0.f, 0.f, 3.f, 5.f) &&
+				!Circle_IntersectsRing(insideRingHole, 0.f, 0.f, 3.f, 5.f) &&
+				Circle_IntersectsRing(outerRingTangent, 0.f, 0.f, 3.f, 5.f) &&
+				!Circle_IntersectsRing(outsideRing, 0.f, 0.f, 3.f, 5.f),
+			"Respect both inclusive ring boundaries and reject both misses");
+
+		const BODY_CIRCLE_XZ rotatedShapeHit{2.f, 2.f, 0.25f};
+		const BODY_CIRCLE_XZ rotatedShapeMiss{0.f, 2.5f, 0.25f};
+		tests.Require(
+			Circle_IntersectsForwardBox(rotatedShapeHit, 0.f, 0.f, 1.f, 1.f, 4.f, 0.5f) &&
+				!Circle_IntersectsForwardBox(rotatedShapeMiss, 0.f, 0.f, 1.f, 1.f, 4.f, 0.5f),
+			"Evaluate a forward box in its rotated basis");
+		tests.Require(
+			Circle_IntersectsCone(rotatedShapeHit, 0.f, 0.f, 1.f, 1.f, 5.f, 60.f) &&
+				!Circle_IntersectsCone(rotatedShapeMiss, 0.f, 0.f, 1.f, 1.f, 5.f, 60.f),
+			"Evaluate a cone in its rotated basis");
+		tests.Require(
+			Circle_IntersectsCross(rotatedShapeHit, 0.f, 0.f, 1.f, 1.f, 4.f, 0.5f) &&
+				!Circle_IntersectsCross(rotatedShapeMiss, 0.f, 0.f, 1.f, 1.f, 4.f, 0.5f),
+			"Evaluate a cross in its rotated basis");
+
+		tests.Require(
+			Circle_IntersectsEllipticSector({0.f, 9.f, .1f}, 0.f, 0.f, 0.f, 1.f, 1.f, 10.f, 60.f) &&
+				!Circle_IntersectsEllipticSector({1.1f, 8.f, .1f}, 0.f, 0.f, 0.f, 1.f, 1.f, 10.f, 60.f) &&
+				Circle_IntersectsEllipticSector({9.f, 0.f, .1f}, 0.f, 0.f, 1.f, 0.f, 1.f, 10.f, 60.f),
+			"Elliptic sectors preserve independent width/depth and rotate with boss facing");
+		tests.Require(
+			!Circle_IntersectsEllipticSector({0.f, 7.f, .1f}, 0.f, 0.f, 0.f, 1.f, 1.f, 10.f, 60.f, true) &&
+				Circle_IntersectsEllipticSector({0.f, -7.f, .1f}, 0.f, 0.f, 0.f, 1.f, 1.f, 10.f, 60.f, true) &&
+				!Circle_IntersectsEllipticSector({1.3f, 0.f, .2f}, 0.f, 0.f, 0.f, 1.f, 1.f, 10.f, 360.f) &&
+				Circle_IntersectsEllipticSector({1.2f, 0.f, .2f}, 0.f, 0.f, 0.f, 1.f, 1.f, 10.f, 360.f),
+			"Reverse sector leaves the safe wedge and ellipse contact uses the actual body radius");
+
+		const float ellipseTheta = .6f;
+		const float arcX = std::sin(ellipseTheta), arcZ = 10.f * std::cos(ellipseTheta);
+		const float normalLength = std::sqrt(arcX * arcX + arcZ * arcZ / 10000.f);
+		const float normalX = arcX / normalLength, normalZ = arcZ / (100.f * normalLength);
+		tests.Require(
+			Circle_IntersectsEllipticSector(
+				{arcX + .25f * normalX, arcZ + .25f * normalZ, .25f},
+				0.f,
+				0.f,
+				0.f,
+				1.f,
+				1.f,
+				10.f,
+				120.f) &&
+				!Circle_IntersectsEllipticSector(
+					{arcX + .251f * normalX, arcZ + .251f * normalZ, .25f},
+					0.f,
+					0.f,
+					0.f,
+					1.f,
+					1.f,
+					10.f,
+					120.f),
+			"Ellipse arc tangency is inclusive and a separated body misses away from the principal axes");
+		tests.Require(
+			!Circle_IntersectsEllipticSector({0.f, 0.f, .1f}, 0.f, 0.f, 0.f, 1.f, 1.f, 10.f, 0.f) &&
+				Circle_IntersectsEllipticSector({0.f, 7.f, .1f}, 0.f, 0.f, 0.f, 1.f, 1.f, 10.f, 0.f, true) &&
+				!Circle_IntersectsEllipticSector({0.f, 0.f, .1f}, 0.f, 0.f, 0.f, 1.f, 1.f, 10.f, 360.f, true) &&
+				!Circle_IntersectsEllipticSector({0.f, 0.f, .1f}, 0.f, 0.f, 0.f, 1.f, 0.f, 10.f, 60.f),
+			"Elliptic sector empty/full complement and invalid radii are explicit");
+
+		constexpr float ROOT_THREE_OVER_TWO = 0.8660254f;
+		const array<BODY_CIRCLE_XZ, 6u> sixDirectionArms = {
+			{{0.f, 5.f, 0.2f},
+			 {0.f, -5.f, 0.2f},
+			 {5.f * ROOT_THREE_OVER_TWO, 2.5f, 0.2f},
+			 {-5.f * ROOT_THREE_OVER_TWO, -2.5f, 0.2f},
+			 {-5.f * ROOT_THREE_OVER_TWO, 2.5f, 0.2f},
+			 {5.f * ROOT_THREE_OVER_TWO, -2.5f, 0.2f}}};
+		const array<BODY_CIRCLE_XZ, 6u> sixDirectionGaps = {
+			{{2.5f, 5.f * ROOT_THREE_OVER_TWO, 0.2f},
+			 {-2.5f, -5.f * ROOT_THREE_OVER_TWO, 0.2f},
+			 {5.f, 0.f, 0.2f},
+			 {-5.f, 0.f, 0.2f},
+			 {2.5f, -5.f * ROOT_THREE_OVER_TWO, 0.2f},
+			 {-2.5f, 5.f * ROOT_THREE_OVER_TWO, 0.2f}}};
+
+		tests.Require(
+			std::all_of(sixDirectionArms.begin(), sixDirectionArms.end(), &CRoomIngressChecks::Hits_SixDirections) &&
+				std::none_of(sixDirectionGaps.begin(), sixDirectionGaps.end(), &CRoomIngressChecks::Hits_SixDirections),
+			"Hit all six centered-strip arms and preserve all six angular gaps");
+	}
+}
+
+NS_END

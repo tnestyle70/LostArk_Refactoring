@@ -1,0 +1,1570 @@
+﻿#include "ServerGameplayContractTests_Runner.h"
+#include "Server_Defines.h"
+#include "ServerGameplayContractTests.h"
+#include "ClientSession.h"
+#include "GameRoom.h"
+#include "Network/PacketWriter.h"
+#include "Network/PacketReader.h"
+#include "ServerApp.h"
+#include "WinSockContext.h"
+#include "WorldDestructionBootstrapContractTests.h"
+#include <Windows.h>
+#include <process.h>
+#include <cstdlib>
+
+using namespace LostArk::Shared;
+
+NS_BEGIN(LostArk::Server)
+
+// 검사 호출 · main(Main.cpp)
+int CServerGameplayContractRunner::Run_RoomPing()
+{
+	TESTS tests{};
+	C2S_ROOM_PING request;
+	request.iClientSequence = 1u;
+	request.eWorldId = WORLD_ID::KOUKUSAYDON_ARENA;
+	request.fPositionX = -2.45f;
+	request.fPositionY = 1.32f;
+	request.fPositionZ = 945.17f;
+	CPacketWriter writer;
+	tests.Require(
+		Write_Message(writer, request) && Is_Known_Packet_Type(PACKET_TYPE::C2S_ROOM_PING) &&
+			Is_Known_Packet_Type(PACKET_TYPE::S2C_ROOM_PING),
+		"Room ping intent and broadcast have registered wire identities");
+	C2S_ROOM_PING decoded;
+	CPacketReader reader{writer.Get_Buffer()};
+	tests.Require(
+		Read_Message(reader, decoded) && !reader.Get_RemainingSize() && decoded.iClientSequence == 1u &&
+			decoded.eWorldId == request.eWorldId && decoded.fPositionZ == request.fPositionZ,
+		"Room ping intent round-trips its world, sequence and picked point");
+
+	for (size_t size = 0u; size < writer.Get_Buffer().size(); ++size)
+	{
+		auto retained = request;
+		retained.iClientSequence = 92u;
+		CPacketReader shortReader{span<const uint8_t>(writer.Get_Buffer()).first(size)};
+		tests.Require(
+			!Read_Message(shortReader, retained) && retained.iClientSequence == 92u,
+			"Truncated room ping preserves the previous decoded intent");
+	}
+
+	for (unsigned kind = 0u; kind < 4u; ++kind)
+	{
+		auto invalid = request;
+
+		if (kind == 0u)
+		{
+			invalid.eWorldId = WORLD_ID::END;
+		}
+
+		if (kind == 1u)
+		{
+			invalid.iClientSequence = 0u;
+		}
+
+		if (kind == 2u)
+		{
+			invalid.fPositionX = numeric_limits<float>::quiet_NaN();
+		}
+
+		if (kind == 3u)
+		{
+			invalid.fPositionZ = 1000001.f;
+		}
+
+		CPacketWriter rejected;
+		tests.Require(
+			!Write_Message(rejected, invalid) && rejected.Get_Buffer().empty(),
+			"Invalid ping world, sequence, nonfinite and out-of-bounds points fail before serialization");
+	}
+
+	auto room = make_unique<CGameRoom>(WORLD_ID::KOUKUSAYDON_ARENA);
+	auto otherRoom = make_unique<CGameRoom>(WORLD_ID::KOUKUSAYDON_ARENA);
+	tests.Require(
+		room->Is_Ready() && otherRoom->Is_Ready(),
+		"Ping isolation fixture loads two independent rooms in the same world");
+	vector<shared_ptr<CClientSession>> sessions;
+
+	for (unsigned id = 1u; id <= 4u; ++id)
+	{
+		auto& target = id < 4u ? *room : *otherRoom;
+		auto& player = target.m_Players[id];
+		player.iPlayerId = id;
+		player.iSessionId = 9000u + id;
+		player.iNetEntityId = 100u + id;
+		player.iCurrentHp = player.iMaximumHp = 100u;
+		player.isCombatReady = true;
+
+		if (id == 3u)
+		{
+			player.iCurrentHp = 0u;
+			player.eAction = PLAYER_ACTION_STATE::DEAD;
+		}
+
+		target.m_PlayerIdBySessionId[player.iSessionId] = id;
+
+		auto session = std::make_shared<CClientSession>(
+			player.iSessionId,
+			INVALID_SOCKET,
+			CClientSession::FRAME_HANDLER{},
+			CClientSession::CLOSED_HANDLER{});
+
+		session->m_isSendRunning.store(true);
+		target.m_Sessions[player.iSessionId] = session;
+		sessions.push_back(std::move(session));
+	}
+
+	room->m_iServerTick = 30u;
+	room->Handle_RoomPing(9001u, request);
+	vector<uint8_t> expected;
+
+	for (size_t i = 0u; i < 3u; ++i)
+	{
+		const auto& frames = sessions[i]->m_OutboundFrames;
+		bool valid = frames.size() == 1u && frames.front().ePacketType == PACKET_TYPE::S2C_ROOM_PING;
+
+		if (valid)
+		{
+			const auto& bytes = frames.front().Bytes;
+			CPacketReader messageReader{span<const uint8_t>(bytes).subspan(PACKET_HEADER_BYTES)};
+			S2C_ROOM_PING ping;
+			valid = Read_Message(messageReader, ping) && !messageReader.Get_RemainingSize() &&
+					ping.iFromNetEntityId == 101u && ping.iClientSequence == 1u && ping.eWorldId == request.eWorldId &&
+					std::abs(ping.fPositionX - request.fPositionX) < .1f &&
+					std::abs(ping.fPositionZ - request.fPositionZ) < .1f;
+
+			if (i == 0u)
+			{
+				expected = bytes;
+			}
+			else
+			{
+				valid = valid && bytes == expected;
+			}
+		}
+
+		// 송신자·같은 방의 다른 참가자·죽은 참가자에게 전달된 핑의 좌표를 비교한다.
+		// 각 클라이언트가 계산한 좌표 대신 동일한 서버 확정값이 가야 한다.
+		tests.Require(valid, "Sender, peer and dead room member receive the identical authoritative ground ping");
+	}
+
+	tests.Require(
+		sessions[3]->m_OutboundFrames.empty(),
+		"Another simulation with the same world id never receives this room's ping");
+	room->Handle_RoomPing(9001u, request);
+
+	auto invalid = request;
+	invalid.iClientSequence = 2u;
+	invalid.eWorldId = WORLD_ID::BERN;
+	room->Handle_RoomPing(9001u, invalid);
+	room->Handle_RoomPing(9004u, request);
+	room->Handle_RoomPing(9003u, request);
+	invalid = request;
+	invalid.iClientSequence = 2u;
+	room->Handle_RoomPing(9001u, invalid);
+	tests.Require(
+		sessions[0]->m_OutboundFrames.size() == 1u && sessions[1]->m_OutboundFrames.size() == 1u &&
+			sessions[2]->m_OutboundFrames.size() == 1u && sessions[3]->m_OutboundFrames.empty(),
+		"Duplicate, wrong-world, outsider, dead-sender and rate-limited pings cannot broadcast");
+	room->m_iServerTick = 60u;
+	invalid = request;
+	invalid.iClientSequence = 3u;
+	invalid.fPositionX = 999999.f;
+	room->Handle_RoomPing(9001u, invalid);
+	tests.Require(
+		sessions[0]->m_OutboundFrames.size() == 1u,
+		"A ping outside this room's navigation surface is rejected");
+	request.iClientSequence = 4u;
+	room->Handle_RoomPing(9001u, request);
+	tests.Require(
+		sessions[0]->m_OutboundFrames.size() == 2u && sessions[1]->m_OutboundFrames.size() == 2u &&
+			sessions[2]->m_OutboundFrames.size() == 2u && sessions[3]->m_OutboundFrames.empty(),
+		"A later valid ping broadcasts once after rejected requests");
+	std::cout << "failures : " << tests.failures << '\n';
+
+	return tests.failures ? 1 : 0;
+}
+
+// 전송 검사마다 한 수신자만 소유한다. 세션을 먼저 종료한 뒤 수신 횟수를 읽는다.
+struct CTransportEvents final : ISessionEvents
+{
+	void On_Frame(SESSION_ID, const PACKET_FRAME& frame) override
+	{
+		if (frame.ePacketType == PACKET_TYPE::C2S_MOVE && frame.Payload == vector<uint8_t>{0x2au})
+		{
+			++Received;
+		}
+	}
+
+	void On_Closed(SESSION_ID) override
+	{
+		++Closed;
+	}
+	std::atomic_uint32_t Closed{0u};
+	std::atomic_uint32_t Received{0u};
+};
+
+struct CServerGameplayContractRunner::CSessionTransportChecks final
+{
+	static bool Observed_Once(const std::atomic_uint32_t& count)
+	{
+		return 1u == count.load();
+	}
+
+	static bool Has_Closed(const std::atomic_uint32_t& count)
+	{
+		return 0u < count.load();
+	}
+
+	static bool Has_Finished(const atomic_bool& finished)
+	{
+		return finished.load();
+	}
+
+	static bool Has_Stopped(const CClientSession& session, const std::atomic_uint32_t& count)
+	{
+		return Observed_Once(count) && !session.m_isSendRunning.load();
+	}
+
+	static bool Has_SendFailure(const CClientSession& session, const std::atomic_uint32_t& count)
+	{
+		return 0u < session.Get_OutboundMetrics().iSendFailureCount && Has_Stopped(session, count);
+	}
+
+	static void Send_Frames(bool& sent, vector<uint8_t>& bytes, CClientSession& session, atomic_bool& finished)
+	{
+		sent = true;
+
+		for (size_t offset = 0u; sent && offset < bytes.size(); offset += MAX_PACKET_BYTES)
+		{
+			sent = session.Send_All(span{bytes}.subspan(offset, MAX_PACKET_BYTES), PACKET_TYPE::S2C_CHAT);
+		}
+
+		finished.store(true);
+	}
+
+	static void Add_Player(
+		auto& room, const SESSION_ID sessionId, const PLAYER_ID playerId, const uint32_t lastMoveSequence)
+	{
+		SERVER_PLAYER player{};
+		player.iSessionId = sessionId;
+		player.iPlayerId = playerId;
+		player.iNetEntityId = playerId;
+		player.eCharacterClass = CHARACTER_CLASS_ID::ARTIST;
+		player.iLastMoveSequence = lastMoveSequence;
+		player.iCurrentHp = 100u;
+		player.iMaximumHp = 100u;
+		room.m_Players.emplace(playerId, player);
+		room.m_PlayerIdBySessionId.emplace(sessionId, playerId);
+		room.m_PlayerIdByEntityId.emplace(playerId, playerId);
+	}
+
+	static auto Move_Command(const SESSION_ID sessionId, const uint32_t sequence)
+	{
+		ROOM_COMMAND command{};
+		auto& commandPayload = command.Set_Message(C2S_MOVE{});
+		command.iSessionId = sessionId;
+		commandPayload.iClientSequence = sequence;
+		commandPayload.fGoalX = static_cast<float>(sequence);
+
+		return command;
+	}
+
+	static auto Skill_Command(const SESSION_ID sessionId, const uint32_t sequence)
+	{
+		ROOM_COMMAND command{};
+		auto& commandPayload = command.Set_Message(C2S_USE_SKILL{});
+		command.iSessionId = sessionId;
+		commandPayload.iClientSequence = sequence;
+		commandPayload.iSkillId = 34010u;
+
+		return command;
+	}
+
+	static auto Aim_Command(const SESSION_ID sessionId, const uint32_t sequence, const SKILL_ID skillId)
+	{
+		ROOM_COMMAND command{};
+		auto& commandPayload = command.Set_Message(C2S_UPDATE_SKILL_AIM{});
+		command.iSessionId = sessionId;
+		commandPayload.iClientSequence = sequence;
+		commandPayload.iSkillId = skillId;
+
+		return command;
+	}
+};
+
+using CSessionTransportChecks = CServerGameplayContractRunner::CSessionTransportChecks;
+
+// 검사 호출 · CServerGameplayContractRunner::Run(ServerGameplayContractTests_Runner.cpp)
+void CServerGameplayContractRunner::Run_SessionTransport(TESTS& tests)
+{
+
+	{
+		CClientSession session{90000u, INVALID_SOCKET, {}, {}};
+		session.Record_InboundPacket(PACKET_TYPE::C2S_MOVE);
+		session.Request_Close(SESSION_DIAGNOSTIC_REASON::SERVER_RECEIVE_ERROR, WSAECONNRESET, "first terminal cause");
+		session.Request_Close(
+			SESSION_DIAGNOSTIC_REASON::SERVER_APPLICATION_CLOSE,
+			WSAEINVAL,
+			"later cleanup must not overwrite");
+
+		const CLIENT_SESSION_CLOSE_DIAGNOSTIC diagnostic = session.Get_CloseDiagnostic();
+		// 수신 오류를 먼저 기록하고 정리를 뒤이어 수행한다.
+		// 마지막 정리 단계가 최초 종료 원인을 덮어쓰면 원래 연결 문제가 진단에서 사라진다.
+		tests.Require(
+			SESSION_DIAGNOSTIC_REASON::SERVER_RECEIVE_ERROR == diagnostic.eReason &&
+				PACKET_TYPE::C2S_MOVE == diagnostic.eLastInboundPacket &&
+				WSAECONNRESET == diagnostic.iNativeErrorCode && "first terminal cause" == diagnostic.strContext &&
+				0u != diagnostic.iLastInboundUnixMilliseconds &&
+				diagnostic.iLastInboundUnixMilliseconds == session.Get_LastInboundUnixMilliseconds() &&
+				0u != diagnostic.iOccurredUnixMilliseconds,
+			"Preserve the first typed session terminal cause across later cleanup");
+	}
+	{
+		auto app = make_unique<CServerApp>();
+		auto protocolSession = std::make_shared<CClientSession>(
+			89995u,
+			INVALID_SOCKET,
+			CClientSession::FRAME_HANDLER{},
+			CClientSession::CLOSED_HANDLER{});
+		auto malformedSession = std::make_shared<CClientSession>(
+			89996u,
+			INVALID_SOCKET,
+			CClientSession::FRAME_HANDLER{},
+			CClientSession::CLOSED_HANDLER{});
+		auto unknownSession = std::make_shared<CClientSession>(
+			89997u,
+			INVALID_SOCKET,
+			CClientSession::FRAME_HANDLER{},
+			CClientSession::CLOSED_HANDLER{});
+
+		app->m_SessionManager.m_Sessions.emplace(89995u, protocolSession);
+		app->m_SessionManager.m_Sessions.emplace(89996u, malformedSession);
+		app->m_SessionManager.m_Sessions.emplace(89997u, unknownSession);
+
+		PACKET_FRAME protocolFrame{};
+		protocolFrame.ePacketType = PACKET_TYPE::C2S_ENTER_WORLD;
+		protocolFrame.Payload = {0xffu, 0xffu, 1u, 0u};
+		protocolSession->Record_InboundPacket(protocolFrame.ePacketType);
+		app->On_SessionFrame(89995u, protocolFrame);
+
+		PACKET_FRAME malformedFrame{};
+		malformedFrame.ePacketType = PACKET_TYPE::C2S_MOVE;
+		malformedSession->Record_InboundPacket(malformedFrame.ePacketType);
+		app->On_SessionFrame(89996u, malformedFrame);
+
+		PACKET_FRAME unknownFrame{};
+		unknownFrame.ePacketType = static_cast<PACKET_TYPE>(0xffffu);
+		unknownSession->Record_InboundPacket(unknownFrame.ePacketType);
+		app->On_SessionFrame(89997u, unknownFrame);
+
+		const CLIENT_SESSION_CLOSE_DIAGNOSTIC protocolDiagnostic = protocolSession->Get_CloseDiagnostic();
+		const CLIENT_SESSION_CLOSE_DIAGNOSTIC malformedDiagnostic = malformedSession->Get_CloseDiagnostic();
+		const CLIENT_SESSION_CLOSE_DIAGNOSTIC unknownDiagnostic = unknownSession->Get_CloseDiagnostic();
+		tests.Require(
+			SESSION_DIAGNOSTIC_REASON::SERVER_CLIENT_MESSAGE_DECODE_FAILED == protocolDiagnostic.eReason &&
+				WSAEPROTONOSUPPORT == protocolDiagnostic.iNativeErrorCode &&
+				string::npos != protocolDiagnostic.strContext.find("protocol mismatch") &&
+				SESSION_DIAGNOSTIC_REASON::SERVER_CLIENT_MESSAGE_DECODE_FAILED == malformedDiagnostic.eReason &&
+				WSAEINVAL == malformedDiagnostic.iNativeErrorCode &&
+				string::npos != malformedDiagnostic.strContext.find("C2S_MOVE") &&
+				SESSION_DIAGNOSTIC_REASON::SERVER_UNKNOWN_PACKET == unknownDiagnostic.eReason &&
+				WSAEPROTONOSUPPORT == unknownDiagnostic.iNativeErrorCode,
+			"Classify protocol mismatch, malformed message, and unknown packet separately");
+	}
+	{
+		/* 큰 테스트 room 상태를 호출 stack에 쌓지 않도록 unique_ptr로 heap에 둔다. */
+		auto roomStorage = make_unique<CGameRoom>(WORLD_ID::TRAINING_GROUND);
+		CGameRoom& room = *roomStorage;
+		auto missingSkillBindingSession = std::make_shared<CClientSession>(
+			89979u,
+			INVALID_SOCKET,
+			CClientSession::FRAME_HANDLER{},
+			CClientSession::CLOSED_HANDLER{});
+		auto missingBindingSession = std::make_shared<CClientSession>(
+			89980u,
+			INVALID_SOCKET,
+			CClientSession::FRAME_HANDLER{},
+			CClientSession::CLOSED_HANDLER{});
+		auto staleSession = std::make_shared<CClientSession>(
+			89981u,
+			INVALID_SOCKET,
+			CClientSession::FRAME_HANDLER{},
+			CClientSession::CLOSED_HANDLER{});
+		auto nonFiniteSession = std::make_shared<CClientSession>(
+			89982u,
+			INVALID_SOCKET,
+			CClientSession::FRAME_HANDLER{},
+			CClientSession::CLOSED_HANDLER{});
+		auto outOfRangeSession = std::make_shared<CClientSession>(
+			89983u,
+			INVALID_SOCKET,
+			CClientSession::FRAME_HANDLER{},
+			CClientSession::CLOSED_HANDLER{});
+
+		room.m_Sessions.emplace(89979u, missingSkillBindingSession);
+		room.m_Sessions.emplace(89980u, missingBindingSession);
+		room.m_Sessions.emplace(89981u, staleSession);
+		room.m_Sessions.emplace(89982u, nonFiniteSession);
+		room.m_Sessions.emplace(89983u, outOfRangeSession);
+
+		CSessionTransportChecks::Add_Player(room, 89981u, 89981u, 10u);
+		CSessionTransportChecks::Add_Player(room, 89982u, 89982u, 0u);
+		CSessionTransportChecks::Add_Player(room, 89983u, 89983u, 0u);
+
+		C2S_USE_SKILL missingSkillBinding{};
+		missingSkillBinding.iClientSequence = 1u;
+		missingSkillBinding.iSkillId = 34010u;
+		missingSkillBindingSession->Record_InboundPacket(PACKET_TYPE::C2S_USE_SKILL);
+		room.Handle_UseSkill(89979u, missingSkillBinding);
+		C2S_MOVE missingBindingMove{};
+		missingBindingMove.iClientSequence = 1u;
+		missingBindingSession->Record_InboundPacket(PACKET_TYPE::C2S_MOVE);
+		room.Handle_Move(89980u, missingBindingMove);
+		C2S_MOVE staleMove{};
+		staleMove.iClientSequence = 10u;
+		staleSession->Record_InboundPacket(PACKET_TYPE::C2S_MOVE);
+		room.Handle_Move(89981u, staleMove);
+		C2S_MOVE nonFiniteMove{};
+		nonFiniteMove.iClientSequence = 1u;
+		nonFiniteMove.fGoalX = (numeric_limits<float>::quiet_NaN)();
+		nonFiniteSession->Record_InboundPacket(PACKET_TYPE::C2S_MOVE);
+		room.Handle_Move(89982u, nonFiniteMove);
+		C2S_MOVE outOfRangeMove{};
+		outOfRangeMove.iClientSequence = 1u;
+		outOfRangeMove.fGoalX = 10001.f;
+		outOfRangeSession->Record_InboundPacket(PACKET_TYPE::C2S_MOVE);
+		room.Handle_Move(89983u, outOfRangeMove);
+
+		const CLIENT_SESSION_CLOSE_DIAGNOSTIC missingSkillBindingDiagnostic =
+			missingSkillBindingSession->Get_CloseDiagnostic();
+		const CLIENT_SESSION_CLOSE_DIAGNOSTIC missingBindingDiagnostic = missingBindingSession->Get_CloseDiagnostic();
+		const CLIENT_SESSION_CLOSE_DIAGNOSTIC staleDiagnostic = staleSession->Get_CloseDiagnostic();
+		const CLIENT_SESSION_CLOSE_DIAGNOSTIC nonFiniteDiagnostic = nonFiniteSession->Get_CloseDiagnostic();
+		const CLIENT_SESSION_CLOSE_DIAGNOSTIC outOfRangeDiagnostic = outOfRangeSession->Get_CloseDiagnostic();
+		tests.Require(
+			SESSION_DIAGNOSTIC_REASON::SERVER_SESSION_BIND_FAILED == missingSkillBindingDiagnostic.eReason &&
+				string::npos != missingSkillBindingDiagnostic.strContext.find(
+									"packet=C2S_USE_SKILL validation=missing-player-binding") &&
+				SESSION_DIAGNOSTIC_REASON::SERVER_SESSION_BIND_FAILED == missingBindingDiagnostic.eReason &&
+				WSAENOTCONN == missingBindingDiagnostic.iNativeErrorCode &&
+				string::npos != missingBindingDiagnostic.strContext.find("validation=missing-player-binding") &&
+				SESSION_DIAGNOSTIC_REASON::SERVER_CLIENT_COMMAND_VALIDATION_FAILED == staleDiagnostic.eReason &&
+				WSAEINVAL == staleDiagnostic.iNativeErrorCode &&
+				string::npos != staleDiagnostic.strContext.find("validation=stale-sequence") &&
+				string::npos != staleDiagnostic.strContext.find("receivedSequence=10 lastSequence=10") &&
+				SESSION_DIAGNOSTIC_REASON::SERVER_CLIENT_COMMAND_VALIDATION_FAILED == nonFiniteDiagnostic.eReason &&
+				string::npos != nonFiniteDiagnostic.strContext.find("validation=non-finite-goal") &&
+				SESSION_DIAGNOSTIC_REASON::SERVER_CLIENT_COMMAND_VALIDATION_FAILED == outOfRangeDiagnostic.eReason &&
+				string::npos != outOfRangeDiagnostic.strContext.find("validation=out-of-range-goal") &&
+				PACKET_TYPE::C2S_MOVE == staleDiagnostic.eLastInboundPacket,
+			"Classify decoded C2S_MOVE binding and command validation failures exactly");
+	}
+	{
+		CServerApp app;
+		auto simulation = std::make_shared<CGameRoom>(WORLD_ID::TRAINING_GROUND);
+		app.m_Rooms.m_SharedGameRooms.emplace(WORLD_ID::TRAINING_GROUND, simulation);
+		app.m_GameData.m_pActiveGameplayGeneration = simulation->Get_ActiveGameplayGeneration();
+		constexpr SESSION_ID cleanupFirstSessionId = 89984u;
+		auto cleanupFirstSession = std::make_shared<CClientSession>(
+			cleanupFirstSessionId,
+			INVALID_SOCKET,
+			CClientSession::FRAME_HANDLER{},
+			CClientSession::CLOSED_HANDLER{});
+
+		app.m_SessionManager.m_Sessions.emplace(cleanupFirstSessionId, cleanupFirstSession);
+		ROOM_COMMAND cleanupFirst{cleanupFirstSessionId, ROOM_LEAVE{PLAYER_DESPAWN_REASON::DISCONNECTED}};
+		const bool cleanupQueued = simulation->Enqueue(std::move(cleanupFirst));
+		C2S_ENTER_WORLD enterWorld{};
+		enterWorld.iProtocolVersion = NETWORK_PROTOCOL_VERSION;
+		enterWorld.eWorldId = WORLD_ID::TRAINING_GROUND;
+		enterWorld.eCharacterClass = CHARACTER_CLASS_ID::ARTIST;
+		enterWorld.strNickName = "CleanupFirstFixture";
+		SESSION_DIAGNOSTIC_REASON cleanupFirstReason = SESSION_DIAGNOSTIC_REASON::NONE;
+		int cleanupFirstNativeError = 0;
+		string cleanupFirstContext;
+		const bool entryRejectedBehindCleanup = !app.m_Rooms.Bind_AndEnqueueEntry(
+			cleanupFirstSessionId,
+			WORLD_ID::TRAINING_GROUND,
+			simulation,
+			enterWorld,
+			cleanupFirstReason,
+			cleanupFirstNativeError,
+			cleanupFirstContext);
+		const bool noEntryCommittedBehindCleanup =
+			!app.m_SessionManager.m_GameplayBindingBySessionId.contains(cleanupFirstSessionId) &&
+			simulation->m_InboundCommands.empty() && 1u == simulation->m_CleanupCommands.size();
+
+		simulation->Tick(1.f / 30.f);
+
+		constexpr SESSION_ID alreadyClosingSessionId = 89985u;
+		auto alreadyClosingSession = std::make_shared<CClientSession>(
+			alreadyClosingSessionId,
+			INVALID_SOCKET,
+			CClientSession::FRAME_HANDLER{},
+			CClientSession::CLOSED_HANDLER{});
+
+		alreadyClosingSession->Request_Close(
+			SESSION_DIAGNOSTIC_REASON::SERVER_PEER_CLOSED,
+			0,
+			"entry race fixture closed first");
+		app.m_SessionManager.m_Sessions.emplace(alreadyClosingSessionId, alreadyClosingSession);
+		enterWorld.strNickName = "AlreadyClosingFixture";
+		SESSION_DIAGNOSTIC_REASON alreadyClosingReason = SESSION_DIAGNOSTIC_REASON::NONE;
+		int alreadyClosingNativeError = 0;
+		string alreadyClosingContext;
+		const bool terminalRecheckRejectedEntry = !app.m_Rooms.Bind_AndEnqueueEntry(
+			alreadyClosingSessionId,
+			WORLD_ID::TRAINING_GROUND,
+			simulation,
+			enterWorld,
+			alreadyClosingReason,
+			alreadyClosingNativeError,
+			alreadyClosingContext);
+
+		tests.Require(
+			cleanupQueued && entryRejectedBehindCleanup && noEntryCommittedBehindCleanup &&
+				SESSION_DIAGNOSTIC_REASON::SERVER_SESSION_BIND_FAILED == cleanupFirstReason &&
+				WSAESHUTDOWN == cleanupFirstNativeError &&
+				string::npos != cleanupFirstContext.find("stage=register-ingress") &&
+				string::npos != cleanupFirstContext.find("REJECTED_PENDING_CLEANUP") &&
+				simulation->m_CleanupCommands.empty() && simulation->m_QueuedCleanupSessionIds.empty() &&
+				terminalRecheckRejectedEntry &&
+				SESSION_DIAGNOSTIC_REASON::SERVER_SESSION_BIND_FAILED == alreadyClosingReason &&
+				WSAESHUTDOWN == alreadyClosingNativeError &&
+				string::npos != alreadyClosingContext.find("stage=terminal-recheck") &&
+				!app.m_SessionManager.m_GameplayBindingBySessionId.contains(alreadyClosingSessionId) &&
+				SESSION_DIAGNOSTIC_REASON::SERVER_PEER_CLOSED == alreadyClosingSession->Get_CloseDiagnostic().eReason,
+			"Reject REGISTER and ENTER behind queued or terminal session cleanup");
+	}
+	{
+		auto failedRoom = std::make_shared<CGameRoom>(WORLD_ID::TRAINING_GROUND);
+		failedRoom->m_iServerTick = 77u;
+		failedRoom->m_strStatus = "fixture stage transition transaction failed";
+		failedRoom->Mark_RuntimeFailure("world-update.pattern-stage-transition");
+		failedRoom->m_strStatus = "later status must not replace first failure";
+		failedRoom->Mark_RuntimeFailure("later-runtime-failure");
+
+		ROOM_COMMAND rejectedMove{};
+		auto& rejectedMovePayload = rejectedMove.Set_Message(C2S_MOVE{});
+		rejectedMove.iSessionId = 89986u;
+		rejectedMovePayload.iClientSequence = 1u;
+
+		const ROOM_COMMAND_ENQUEUE_RESULT rejectedMoveResult = failedRoom->Enqueue_Detailed(std::move(rejectedMove));
+		const string rejectedMoveContext = failedRoom->Describe_EnqueueResult(rejectedMoveResult);
+		SERVER_ROOM_RUNTIME_FAILURE firstFailure{};
+		const bool retainedFirstFailure = failedRoom->Try_GetRuntimeFailure(firstFailure) &&
+										  77u == firstFailure.iServerTick &&
+										  "world-update.pattern-stage-transition" == firstFailure.strSource &&
+										  "fixture stage transition transaction failed" == firstFailure.strDetail;
+
+		CServerApp assignedApp;
+		auto assignedSession = std::make_shared<CClientSession>(
+			89986u,
+			INVALID_SOCKET,
+			CClientSession::FRAME_HANDLER{},
+			CClientSession::CLOSED_HANDLER{});
+
+		assignedApp.m_SessionManager.m_Sessions.emplace(89986u, assignedSession);
+		CSession_Manager::SESSION_GAMEPLAY_BINDING assignedBinding{};
+		assignedBinding.eWorldId = WORLD_ID::TRAINING_GROUND;
+		assignedBinding.pSimulation = failedRoom;
+		assignedApp.m_SessionManager.m_GameplayBindingBySessionId.emplace(89986u, assignedBinding);
+		C2S_MOVE move{};
+		move.iClientSequence = 2u;
+		move.fGoalX = 1.f;
+		move.fGoalZ = 2.f;
+		CPacketWriter moveWriter;
+		PACKET_FRAME moveFrame{};
+		moveFrame.ePacketType = PACKET_TYPE::C2S_MOVE;
+
+		const bool builtMoveFrame = Write_Message(moveWriter, move);
+		moveFrame.Payload = moveWriter.Get_Buffer();
+		assignedApp.On_SessionFrame(89986u, moveFrame);
+
+		const CLIENT_SESSION_CLOSE_DIAGNOSTIC assignedDiagnostic = assignedSession->Get_CloseDiagnostic();
+
+		CServerApp entryApp;
+		auto entrySession = std::make_shared<CClientSession>(
+			89987u,
+			INVALID_SOCKET,
+			CClientSession::FRAME_HANDLER{},
+			CClientSession::CLOSED_HANDLER{});
+
+		entryApp.m_SessionManager.m_Sessions.emplace(89987u, entrySession);
+		entryApp.m_Rooms.m_SharedGameRooms.emplace(WORLD_ID::TRAINING_GROUND, failedRoom);
+		entryApp.m_GameData.m_pActiveGameplayGeneration = failedRoom->Get_ActiveGameplayGeneration();
+		C2S_ENTER_WORLD enterWorld{};
+		enterWorld.iProtocolVersion = NETWORK_PROTOCOL_VERSION;
+		enterWorld.eWorldId = WORLD_ID::TRAINING_GROUND;
+		enterWorld.eCharacterClass = CHARACTER_CLASS_ID::ARTIST;
+		enterWorld.strNickName = "RuntimeFailureEntryFixture";
+		SESSION_DIAGNOSTIC_REASON entryReason = SESSION_DIAGNOSTIC_REASON::NONE;
+		int entryNativeError = 0;
+		string entryContext;
+		const bool entryRejected = !entryApp.m_Rooms.Bind_AndEnqueueEntry(
+			89987u,
+			WORLD_ID::TRAINING_GROUND,
+			failedRoom,
+			enterWorld,
+			entryReason,
+			entryNativeError,
+			entryContext);
+
+		tests.Require(
+			ROOM_COMMAND_ENQUEUE_RESULT::REJECTED_ROOM_NOT_READY == rejectedMoveResult && retainedFirstFailure &&
+				builtMoveFrame && string::npos != rejectedMoveContext.find("firstFailureTick=77") &&
+				string::npos != rejectedMoveContext.find("world-update.pattern-stage-transition") &&
+				SESSION_DIAGNOSTIC_REASON::SERVER_ROOM_RUNTIME_FAILED == assignedDiagnostic.eReason &&
+				WSAESHUTDOWN == assignedDiagnostic.iNativeErrorCode &&
+				string::npos != assignedDiagnostic.strContext.find("REJECTED_ROOM_NOT_READY") &&
+				string::npos != assignedDiagnostic.strContext.find("fixture stage transition transaction failed") &&
+				entryRejected && SESSION_DIAGNOSTIC_REASON::SERVER_ROOM_RUNTIME_FAILED == entryReason &&
+				WSAESHUTDOWN == entryNativeError && string::npos != entryContext.find("stage=register-ingress") &&
+				string::npos != entryContext.find("fixture stage transition transaction failed") &&
+				!entryApp.m_SessionManager.m_GameplayBindingBySessionId.contains(89987u),
+			"Classify a stopped room separately from ingress capacity and retain its first runtime failure for active-command and re-entry diagnostics");
+	}
+	{
+		array<wchar_t, 32768u> modulePath{};
+		const DWORD moduleLength =
+			::GetModuleFileNameW(nullptr, modulePath.data(), static_cast<DWORD>(modulePath.size()));
+		const std::filesystem::path diagnosticPath =
+			0u == moduleLength || moduleLength >= modulePath.size()
+				? std::filesystem::path{}
+				: std::filesystem::path{modulePath.data()}.parent_path() / L"Diagnostics" /
+					  (L"server-session-" + std::to_wstring(::GetCurrentProcessId()) + L".jsonl");
+		error_code removeError;
+
+		if (!diagnosticPath.empty())
+		{
+			std::filesystem::remove(diagnosticPath, removeError);
+		}
+
+		auto app = make_unique<CServerApp>();
+		auto session = std::make_shared<CClientSession>(
+			89994u,
+			INVALID_SOCKET,
+			CClientSession::FRAME_HANDLER{},
+			CClientSession::CLOSED_HANDLER{});
+		constexpr PLAYER_ID diagnosticPlayerId = 90094u;
+		constexpr NET_ENTITY_ID diagnosticEntityId = 90194u;
+		session->Bind_PlayerId(diagnosticPlayerId);
+		session->Record_InboundPacket(PACKET_TYPE::C2S_MOVE);
+		session->Request_Close(
+			SESSION_DIAGNOSTIC_REASON::SERVER_RECEIVE_ERROR,
+			WSAECONNRESET,
+			"JSON schema contract fixture");
+
+		auto simulation = std::make_shared<CGameRoom>(WORLD_ID::TRAINING_GROUND);
+		SERVER_PLAYER diagnosticPlayer{};
+		diagnosticPlayer.iSessionId = 89994u;
+		diagnosticPlayer.iPlayerId = diagnosticPlayerId;
+		diagnosticPlayer.iNetEntityId = diagnosticEntityId;
+		diagnosticPlayer.eCharacterClass = CHARACTER_CLASS_ID::ARTIST;
+		diagnosticPlayer.iCurrentHp = 100u;
+		diagnosticPlayer.iMaximumHp = 100u;
+		simulation->m_Sessions.emplace(89994u, session);
+		simulation->m_Players.emplace(diagnosticPlayerId, diagnosticPlayer);
+		simulation->m_PlayerIdBySessionId.emplace(89994u, diagnosticPlayerId);
+		simulation->m_PlayerIdByEntityId.emplace(diagnosticEntityId, diagnosticPlayerId);
+		CSession_Manager::SESSION_GAMEPLAY_BINDING binding{};
+		binding.eWorldId = WORLD_ID::TRAINING_GROUND;
+		binding.pSimulation = simulation;
+		app->m_SessionManager.m_Sessions.emplace(89994u, session);
+		app->m_SessionManager.m_GameplayBindingBySessionId.emplace(89994u, binding);
+		app->On_SessionClosed(89994u);
+
+		const bool cleanupGuaranteedForBoundClose =
+			!app->m_SessionManager.m_GameplayBindingBySessionId.contains(89994u) &&
+			1u == simulation->m_CleanupCommands.size() && 1u == simulation->m_QueuedCleanupSessionIds.size();
+
+		string jsonLine;
+
+		if (!diagnosticPath.empty())
+		{
+			ifstream log{diagnosticPath, std::ios::binary};
+			(void)std::getline(log, jsonLine);
+		}
+
+		string jsonStatus;
+		const bool parsed = CSession_Manager::Validate_ServerSessionDiagnosticJson(jsonLine, jsonStatus);
+		const bool schemaExact = string::npos != jsonLine.find("\"schema\":\"lostark.server-session-diagnostic\"") &&
+								 string::npos != jsonLine.find("\"formatVersion\":1") &&
+								 string::npos == jsonLine.find("\"schemaVersion\"") &&
+								 string::npos != jsonLine.find("\"wasBound\":true") &&
+								 string::npos != jsonLine.find("\"leaveEnqueued\":true");
+
+		simulation->Tick(1.f / 30.f);
+
+		const bool cleanupReleasedBoundPlayer =
+			simulation->m_CleanupCommands.empty() && simulation->m_QueuedCleanupSessionIds.empty() &&
+			!simulation->m_Sessions.contains(89994u) && !simulation->m_Players.contains(diagnosticPlayerId) &&
+			!simulation->m_PlayerIdBySessionId.contains(89994u) &&
+			!simulation->m_PlayerIdByEntityId.contains(diagnosticEntityId) &&
+			INVALID_PLAYER_ID == session->Get_PlayerId();
+
+		if (!diagnosticPath.empty())
+		{
+			std::filesystem::remove(diagnosticPath, removeError);
+		}
+
+		tests.Require(
+			!diagnosticPath.empty() && parsed && schemaExact && jsonStatus.empty() && cleanupGuaranteedForBoundClose &&
+				cleanupReleasedBoundPlayer,
+			"Write the versioned diagnostic and guarantee cleanup for a bound close");
+	}
+	{
+		CWinSockContext winSock;
+		SOCKET sessionSocket = INVALID_SOCKET;
+		SOCKET peerSocket = INVALID_SOCKET;
+		const bool socketReady = winSock.Initialize() && Create_LoopbackSocketPair(sessionSocket, peerSocket);
+		CTransportEvents events;
+		auto& closedCount = events.Closed;
+		unique_ptr<CClientSession> session;
+
+		if (socketReady)
+		{
+
+			session = make_unique<CClientSession>(89998u, sessionSocket, events);
+			sessionSocket = INVALID_SOCKET;
+		}
+
+		const bool started = socketReady && session->Start();
+		CLIENT_SESSION_PEER_ENDPOINT peerEndpoint{};
+
+		if (started)
+		{
+			peerEndpoint = session->Get_PeerEndpoint();
+			Close_TestSocket(peerSocket);
+
+			(void)Wait_Until(std::chrono::milliseconds(1500), &CSessionTransportChecks::Observed_Once, closedCount);
+		}
+
+		const CLIENT_SESSION_CLOSE_DIAGNOSTIC diagnostic =
+			nullptr == session ? CLIENT_SESSION_CLOSE_DIAGNOSTIC{} : session->Get_CloseDiagnostic();
+
+		if (session)
+		{
+			session->Stop();
+		}
+
+		session.reset();
+		Close_TestSocket(sessionSocket);
+		Close_TestSocket(peerSocket);
+		tests.Require(
+			started && 1u == closedCount.load() && "127.0.0.1" == peerEndpoint.strAddress && 0u != peerEndpoint.iPort &&
+				SESSION_DIAGNOSTIC_REASON::SERVER_PEER_CLOSED == diagnostic.eReason && 0 == diagnostic.iNativeErrorCode,
+			"Capture immutable peer endpoint and an orderly peer-close reason");
+	}
+	{
+		CWinSockContext winSock;
+		SOCKET sessionSocket = INVALID_SOCKET;
+		SOCKET peerSocket = INVALID_SOCKET;
+		const bool socketReady = winSock.Initialize() && Create_LoopbackSocketPair(sessionSocket, peerSocket);
+		CTransportEvents events;
+		auto& closedCount = events.Closed;
+		unique_ptr<CClientSession> session;
+
+		if (socketReady)
+		{
+
+			session = make_unique<CClientSession>(89999u, sessionSocket, events);
+			sessionSocket = INVALID_SOCKET;
+		}
+
+		const bool started = socketReady && session->Start();
+		bool invalidFrameSent = false;
+
+		if (started)
+		{
+			const array<uint8_t, PACKET_HEADER_BYTES>
+				invalidFrame{5u, 0u, 0u, 0u, static_cast<uint8_t>(PACKET_TYPE::C2S_ENTER_WORLD), 0u};
+
+			invalidFrameSent =
+				static_cast<int>(invalidFrame.size()) == ::send(
+															 peerSocket,
+															 reinterpret_cast<const char*>(invalidFrame.data()),
+															 static_cast<int>(invalidFrame.size()),
+															 0);
+
+			(void)Wait_Until(std::chrono::milliseconds(1500), &CSessionTransportChecks::Observed_Once, closedCount);
+		}
+
+		const CLIENT_SESSION_CLOSE_DIAGNOSTIC diagnostic =
+			nullptr == session ? CLIENT_SESSION_CLOSE_DIAGNOSTIC{} : session->Get_CloseDiagnostic();
+
+		if (session)
+		{
+			session->Stop();
+		}
+
+		session.reset();
+		Close_TestSocket(sessionSocket);
+		Close_TestSocket(peerSocket);
+		tests.Require(
+			started && invalidFrameSent && 1u == closedCount.load() &&
+				SESSION_DIAGNOSTIC_REASON::SERVER_INVALID_FRAME == diagnostic.eReason &&
+				WSAEPROTONOSUPPORT == diagnostic.iNativeErrorCode &&
+				PACKET_TYPE::INVALID == diagnostic.eLastInboundPacket,
+			"Classify an invalid TCP frame before closing only its session");
+	}
+	{
+		CClientSession session{90001u, INVALID_SOCKET, {}, {}};
+		session.m_isSendRunning.store(true);
+
+		const auto firstSnapshot = session.Queue_OutboundFrame(PACKET_TYPE::S2C_WORLD_SNAPSHOT, {1u});
+		const auto firstReliable = session.Queue_OutboundFrame(PACKET_TYPE::S2C_CHAT, {10u});
+		const auto secondSnapshot = session.Queue_OutboundFrame(PACKET_TYPE::S2C_WORLD_SNAPSHOT, {2u});
+		const auto secondReliable = session.Queue_OutboundFrame(PACKET_TYPE::S2C_PLAYER_DESPAWNED, {11u});
+		const auto thirdSnapshot = session.Queue_OutboundFrame(PACKET_TYPE::S2C_WORLD_SNAPSHOT, {3u});
+		const CLIENT_SESSION_OUTBOUND_METRICS metrics = session.Get_OutboundMetrics();
+		const bool latestWinsAndReliableOrder =
+			CClientSession::OUTBOUND_ENQUEUE_RESULT::QUEUED == firstSnapshot &&
+			CClientSession::OUTBOUND_ENQUEUE_RESULT::QUEUED == firstReliable &&
+			CClientSession::OUTBOUND_ENQUEUE_RESULT::COALESCED == secondSnapshot &&
+			CClientSession::OUTBOUND_ENQUEUE_RESULT::QUEUED == secondReliable &&
+			CClientSession::OUTBOUND_ENQUEUE_RESULT::COALESCED == thirdSnapshot &&
+			3u == session.m_OutboundFrames.size() &&
+			PACKET_TYPE::S2C_CHAT == session.m_OutboundFrames[0u].ePacketType &&
+			10u == session.m_OutboundFrames[0u].Bytes.front() &&
+			PACKET_TYPE::S2C_PLAYER_DESPAWNED == session.m_OutboundFrames[1u].ePacketType &&
+			11u == session.m_OutboundFrames[1u].Bytes.front() &&
+			PACKET_TYPE::S2C_WORLD_SNAPSHOT == session.m_OutboundFrames[2u].ePacketType &&
+			3u == session.m_OutboundFrames[2u].Bytes.front() && 3u == metrics.iSnapshotEnqueuedFrameCount &&
+			2u == metrics.iSnapshotCoalescedFrameCount && 2u == metrics.iReliableEnqueuedFrameCount;
+
+		session.Request_Close();
+		tests.Require(
+			latestWinsAndReliableOrder,
+			"Coalesce queued snapshots to latest-wins without reordering reliable frames");
+	}
+	{
+		CClientSession session{90014u, INVALID_SOCKET, {}, {}};
+		session.m_isSendRunning.store(true);
+
+		// The Release spinning-card incident exhausted 128 frames at only 20 KiB.
+		// Model a longer small-event burst while the sender cannot drain its queue.
+		constexpr size_t EVENT_COUNT = 512u;
+		bool admitted = true;
+
+		for (size_t index = 0u; index < EVENT_COUNT; ++index)
+		{
+			vector<uint8_t> frame(214u, 0u);
+			frame[0] = static_cast<uint8_t>(index);
+			frame[1] = static_cast<uint8_t>(index >> 8u);
+			admitted =
+				(CClientSession::OUTBOUND_ENQUEUE_RESULT::QUEUED ==
+				 session.Queue_OutboundFrame(PACKET_TYPE::S2C_COMBAT_OBJECT_PRESENTATION_EVENT, std::move(frame))) &&
+				admitted;
+
+			if (index % 8u == 0u)
+			{
+				(void)session.Queue_OutboundFrame(PACKET_TYPE::S2C_WORLD_SNAPSHOT, {static_cast<uint8_t>(index)});
+			}
+		}
+
+		size_t nextEvent = 0u, snapshots = 0u;
+		bool ordered = true;
+
+		for (const auto& frame : session.m_OutboundFrames)
+		{
+			if (frame.ePacketType == PACKET_TYPE::S2C_WORLD_SNAPSHOT)
+			{
+				++snapshots;
+				continue;
+			}
+
+			ordered = ordered && frame.ePacketType == PACKET_TYPE::S2C_COMBAT_OBJECT_PRESENTATION_EVENT &&
+					  frame.Bytes.size() == 214u && frame.Bytes[0] == static_cast<uint8_t>(nextEvent) &&
+					  frame.Bytes[1] == static_cast<uint8_t>(nextEvent >> 8u);
+			++nextEvent;
+		}
+
+		const auto metrics = session.Get_OutboundMetrics();
+		tests.Require(
+			admitted && ordered && nextEvent == EVENT_COUNT && snapshots == 1u &&
+				metrics.iReliableEnqueuedFrameCount == EVENT_COUNT && metrics.iReliableRejectedFrameCount == 0u &&
+				metrics.iSnapshotCoalescedFrameCount == 63u && metrics.iSnapshotDroppedFrameCount == 0u &&
+				metrics.iCurrentQueuedByteCount == EVENT_COUNT * 214u + 1u &&
+				session.Get_CloseDiagnostic().eReason == SESSION_DIAGNOSTIC_REASON::NONE,
+			"Retain a 512-event combat burst in FIFO while coalescing snapshots under temporary send pressure");
+		session.Request_Close();
+	}
+	{
+		CClientSession session{90015u, INVALID_SOCKET, {}, {}};
+		session.m_isSendRunning.store(true);
+		constexpr size_t FRAME_BYTES = 8192u;
+		constexpr size_t BYTE_LIMIT_FRAMES = CClientSession::MAX_OUTBOUND_BYTE_COUNT / FRAME_BYTES;
+		bool admitted = true;
+
+		for (size_t index = 0u; index < BYTE_LIMIT_FRAMES; ++index)
+		{
+			admitted = (CClientSession::OUTBOUND_ENQUEUE_RESULT::QUEUED ==
+						session.Queue_OutboundFrame(PACKET_TYPE::S2C_CHAT, vector<uint8_t>(FRAME_BYTES, 1u))) &&
+					   admitted;
+		}
+
+		const array<uint8_t, 1u> payload{2u};
+		const bool overflowClosed = !session.Send_Frame(PACKET_TYPE::S2C_CHAT, payload);
+		const auto diagnostic = session.Get_CloseDiagnostic();
+		tests.Require(
+			admitted && BYTE_LIMIT_FRAMES < CClientSession::MAX_OUTBOUND_FRAME_COUNT && overflowClosed &&
+				!session.m_isSendRunning.load() && session.m_OutboundFrames.empty() &&
+				diagnostic.eReason == SESSION_DIAGNOSTIC_REASON::SERVER_RELIABLE_OUTBOUND_OVERFLOW &&
+				diagnostic.iQueuedFrameCountAtClose == BYTE_LIMIT_FRAMES &&
+				diagnostic.iQueuedByteCountAtClose == CClientSession::MAX_OUTBOUND_BYTE_COUNT,
+			"Keep the 8 MiB reliable byte limit and fail-close when large frames exhaust it");
+	}
+	{
+		CClientSession session{90002u, INVALID_SOCKET, {}, {}};
+		session.m_isSendRunning.store(true);
+		constexpr size_t SNAPSHOT_FRAME_LIMIT =
+			CClientSession::MAX_OUTBOUND_FRAME_COUNT - CClientSession::RELIABLE_FRAME_RESERVE;
+		bool admittedSnapshotBand = true;
+
+		for (size_t index = 0u; index < SNAPSHOT_FRAME_LIMIT; ++index)
+		{
+			admittedSnapshotBand =
+				admittedSnapshotBand &&
+				CClientSession::OUTBOUND_ENQUEUE_RESULT::QUEUED ==
+					session.Queue_OutboundFrame(PACKET_TYPE::S2C_CHAT, {static_cast<uint8_t>(index)});
+		}
+
+		const auto droppedSnapshot = session.Queue_OutboundFrame(PACKET_TYPE::S2C_WORLD_SNAPSHOT, {1u});
+		bool admittedReliableReserve = true;
+
+		while (session.m_OutboundFrames.size() < CClientSession::MAX_OUTBOUND_FRAME_COUNT)
+		{
+			admittedReliableReserve =
+				admittedReliableReserve && CClientSession::OUTBOUND_ENQUEUE_RESULT::QUEUED ==
+											   session.Queue_OutboundFrame(PACKET_TYPE::S2C_CHAT, {2u});
+		}
+
+		const auto overflow = session.Queue_OutboundFrame(PACKET_TYPE::S2C_CHAT, {3u});
+		const bool queuePreservedOnOverflow =
+			CClientSession::MAX_OUTBOUND_FRAME_COUNT == session.m_OutboundFrames.size();
+		const array<uint8_t, 1u> payload{4u};
+		const bool publicOverflowFailedClosed = !session.Send_Frame(PACKET_TYPE::S2C_CHAT, payload) &&
+												!session.m_isSendRunning.load() && session.m_OutboundFrames.empty();
+		const CLIENT_SESSION_CLOSE_DIAGNOSTIC closeDiagnostic = session.Get_CloseDiagnostic();
+		const CLIENT_SESSION_OUTBOUND_METRICS metrics = session.Get_OutboundMetrics();
+		tests.Require(
+			admittedSnapshotBand && admittedReliableReserve &&
+				CClientSession::OUTBOUND_ENQUEUE_RESULT::DROPPED_SNAPSHOT == droppedSnapshot &&
+				CClientSession::OUTBOUND_ENQUEUE_RESULT::RELIABLE_OVERFLOW == overflow && queuePreservedOnOverflow &&
+				publicOverflowFailedClosed &&
+				SESSION_DIAGNOSTIC_REASON::SERVER_RELIABLE_OUTBOUND_OVERFLOW == closeDiagnostic.eReason &&
+				WSAENOBUFS == closeDiagnostic.iNativeErrorCode &&
+				CClientSession::MAX_OUTBOUND_FRAME_COUNT == closeDiagnostic.iQueuedFrameCountAtClose &&
+				1u == metrics.iSnapshotDroppedFrameCount && 2u == metrics.iReliableRejectedFrameCount &&
+				CClientSession::MAX_OUTBOUND_FRAME_COUNT == metrics.iQueuedFrameHighWatermark,
+			"Reserve outbound capacity for reliable FIFO and fail-close only the overflowing session");
+	}
+	{
+		CWinSockContext winSock;
+		const bool initialized = winSock.Initialize();
+		SOCKET slowSessionSocket = INVALID_SOCKET;
+		SOCKET slowPeerSocket = INVALID_SOCKET;
+		SOCKET fastSessionSocket = INVALID_SOCKET;
+		SOCKET fastPeerSocket = INVALID_SOCKET;
+		bool socketsReady = initialized && Create_LoopbackSocketPair(slowSessionSocket, slowPeerSocket) &&
+							Create_LoopbackSocketPair(fastSessionSocket, fastPeerSocket);
+
+		if (socketsReady)
+		{
+			const int smallBufferBytes = 1024;
+			socketsReady = SOCKET_ERROR != ::setsockopt(
+											   slowSessionSocket,
+											   SOL_SOCKET,
+											   SO_SNDBUF,
+											   reinterpret_cast<const char*>(&smallBufferBytes),
+											   static_cast<int>(sizeof(smallBufferBytes))) &&
+						   SOCKET_ERROR != ::setsockopt(
+											   slowPeerSocket,
+											   SOL_SOCKET,
+											   SO_RCVBUF,
+											   reinterpret_cast<const char*>(&smallBufferBytes),
+											   static_cast<int>(sizeof(smallBufferBytes)));
+		}
+
+		CTransportEvents slowEvents;
+		auto& slowClosedCount = slowEvents.Closed;
+		CTransportEvents fastEvents;
+		auto& fastClosedCount = fastEvents.Closed;
+		unique_ptr<CClientSession> slowSession;
+		unique_ptr<CClientSession> fastSession;
+
+		if (socketsReady)
+		{
+
+			slowSession = make_unique<CClientSession>(90003u, slowSessionSocket, slowEvents);
+			slowSessionSocket = INVALID_SOCKET;
+
+			fastSession = make_unique<CClientSession>(90004u, fastSessionSocket, fastEvents);
+			fastSessionSocket = INVALID_SOCKET;
+		}
+
+		const bool sessionsStarted = socketsReady && slowSession->Start() && fastSession->Start();
+		bool slowEnqueueStayedBounded = false;
+		bool slowCoalescedSnapshots = false;
+		bool fastReliableFifo = false;
+		bool slowClosureWasIsolated = false;
+		bool cleanShutdownWasBounded = false;
+
+		if (sessionsStarted)
+		{
+			vector<uint8_t> snapshotPayload(static_cast<size_t>(MAX_PACKET_BYTES) - PACKET_HEADER_BYTES, 0xA5u);
+			const auto enqueueStart = std::chrono::steady_clock::now();
+			size_t acceptedSnapshotCount = 0u;
+
+			for (size_t index = 0u; index < 256u; ++index)
+			{
+				snapshotPayload.front() = static_cast<uint8_t>(index);
+
+				if (!slowSession->Send_Frame(PACKET_TYPE::S2C_WORLD_SNAPSHOT, snapshotPayload))
+				{
+					break;
+				}
+
+				++acceptedSnapshotCount;
+			}
+
+			const auto enqueueElapsed = std::chrono::steady_clock::now() - enqueueStart;
+			const CLIENT_SESSION_OUTBOUND_METRICS slowMetrics = slowSession->Get_OutboundMetrics();
+			slowEnqueueStayedBounded = acceptedSnapshotCount > 1u && enqueueElapsed < std::chrono::milliseconds(1500);
+			slowCoalescedSnapshots =
+				0u < slowMetrics.iSnapshotCoalescedFrameCount && 1u >= slowMetrics.iCurrentQueuedFrameCount;
+
+			const array<uint8_t, 1u> firstPayload{21u};
+			const array<uint8_t, 1u> secondPayload{22u};
+			const array<uint8_t, 1u> thirdPayload{23u};
+			const bool queuedFastFrames = fastSession->Send_Frame(PACKET_TYPE::S2C_CHAT, firstPayload) &&
+										  fastSession->Send_Frame(PACKET_TYPE::S2C_ENTER_REJECTED, secondPayload) &&
+										  fastSession->Send_Frame(PACKET_TYPE::S2C_PLAYER_DESPAWNED, thirdPayload);
+			RECEIVED_TEST_FRAME receivedFirst{};
+			RECEIVED_TEST_FRAME receivedSecond{};
+			RECEIVED_TEST_FRAME receivedThird{};
+			fastReliableFifo =
+				queuedFastFrames && Receive_TestFrame(fastPeerSocket, receivedFirst) &&
+				Receive_TestFrame(fastPeerSocket, receivedSecond) && Receive_TestFrame(fastPeerSocket, receivedThird) &&
+				PACKET_TYPE::S2C_CHAT == receivedFirst.packetType && 1u == receivedFirst.payload.size() &&
+				firstPayload.front() == receivedFirst.payload.front() &&
+				PACKET_TYPE::S2C_ENTER_REJECTED == receivedSecond.packetType && 1u == receivedSecond.payload.size() &&
+				secondPayload.front() == receivedSecond.payload.front() &&
+				PACKET_TYPE::S2C_PLAYER_DESPAWNED == receivedThird.packetType && 1u == receivedThird.payload.size() &&
+				thirdPayload.front() == receivedThird.payload.front();
+
+			Close_TestSocket(slowPeerSocket);
+
+			const bool slowSessionClosed =
+				Wait_Until(std::chrono::milliseconds(1500), &CSessionTransportChecks::Has_Closed, slowClosedCount);
+			const array<uint8_t, 1u> survivorPayload{24u};
+			RECEIVED_TEST_FRAME survivorFrame{};
+			slowClosureWasIsolated =
+				slowSessionClosed && fastSession->Send_Frame(PACKET_TYPE::S2C_CHAT, survivorPayload) &&
+				Receive_TestFrame(fastPeerSocket, survivorFrame) && PACKET_TYPE::S2C_CHAT == survivorFrame.packetType &&
+				1u == survivorFrame.payload.size() && survivorPayload.front() == survivorFrame.payload.front();
+
+			const auto shutdownStart = std::chrono::steady_clock::now();
+			slowSession->Stop();
+			fastSession->Stop();
+
+			const auto shutdownElapsed = std::chrono::steady_clock::now() - shutdownStart;
+			cleanShutdownWasBounded = shutdownElapsed < std::chrono::milliseconds(3000) &&
+									  1u == slowClosedCount.load() && 1u == fastClosedCount.load();
+		}
+		else
+		{
+			if (slowSession)
+			{
+				slowSession->Stop();
+			}
+
+			if (fastSession)
+			{
+				fastSession->Stop();
+			}
+		}
+
+		slowSession.reset();
+		fastSession.reset();
+		Close_TestSocket(slowSessionSocket);
+		Close_TestSocket(slowPeerSocket);
+		Close_TestSocket(fastSessionSocket);
+		Close_TestSocket(fastPeerSocket);
+		tests.Require(
+			initialized && socketsReady && sessionsStarted && slowEnqueueStayedBounded && slowCoalescedSnapshots &&
+				fastReliableFifo && slowClosureWasIsolated && cleanShutdownWasBounded,
+			"Isolate a slow reader while preserving another session FIFO and bounded shutdown");
+	}
+
+	// A transient zero-window/backpressure episode must not become a disconnect.
+	// Send real frame-sized chunks: one large Winsock send can be buffered in full.
+	for (const bool resumeReader : {false, true})
+	{
+		CWinSockContext winSock;
+		SOCKET sessionSocket = INVALID_SOCKET, peerSocket = INVALID_SOCKET;
+		bool ready = winSock.Initialize() && Create_LoopbackSocketPair(sessionSocket, peerSocket);
+
+		if (ready)
+		{
+			const int bufferBytes = 1024;
+			ready = SOCKET_ERROR != ::setsockopt(
+										sessionSocket,
+										SOL_SOCKET,
+										SO_SNDBUF,
+										reinterpret_cast<const char*>(&bufferBytes),
+										sizeof(bufferBytes)) &&
+					SOCKET_ERROR != ::setsockopt(
+										peerSocket,
+										SOL_SOCKET,
+										SO_RCVBUF,
+										reinterpret_cast<const char*>(&bufferBytes),
+										sizeof(bufferBytes));
+		}
+
+		unique_ptr<CClientSession> session;
+
+		if (ready)
+		{
+			session = make_unique<CClientSession>(
+				resumeReader ? 90010u : 90008u,
+				sessionSocket,
+				CClientSession::FRAME_HANDLER{},
+				CClientSession::CLOSED_HANDLER{});
+			sessionSocket = INVALID_SOCKET;
+			ready = session->Configure_TransportOptions();
+		}
+
+		bool remainedOpen = false, completedCorrectly = false, boundedStop = false;
+
+		if (ready)
+		{
+			session->m_isSendRunning.store(true);
+			vector<uint8_t> bytes(16u * 1024u * 1024u);
+
+			for (size_t i = 0; i < bytes.size(); ++i)
+			{
+				bytes[i] = static_cast<uint8_t>(i * 37u);
+			}
+
+			atomic_bool finished{false};
+			bool sent = false;
+
+			thread sender(
+				&CSessionTransportChecks::Send_Frames,
+				std::ref(sent),
+				std::ref(bytes),
+				std::ref(*session),
+				std::ref(finished));
+
+			std::this_thread::sleep_for(
+				std::chrono::milliseconds(
+					resumeReader ? 750u : CClientSession::TERMINAL_DRAIN_TIMEOUT_MILLISECONDS + 250u));
+			remainedOpen = !finished.load() && session->Is_Open() &&
+						   session->Get_CloseDiagnostic().eReason == SESSION_DIAGNOSTIC_REASON::NONE;
+
+			if (resumeReader)
+			{
+				const int receiveBytes = 1024 * 1024;
+				(void)::setsockopt(
+					peerSocket,
+					SOL_SOCKET,
+					SO_RCVBUF,
+					reinterpret_cast<const char*>(&receiveBytes),
+					sizeof(receiveBytes));
+				vector<uint8_t> received(bytes.size());
+				const bool exact = Receive_Exact(peerSocket, received) && received == bytes;
+
+				const bool completed =
+					Wait_Until(std::chrono::milliseconds(1500), &CSessionTransportChecks::Has_Finished, finished);
+
+				completedCorrectly = exact && completed && sent &&
+									 session->Get_CloseDiagnostic().eReason == SESSION_DIAGNOSTIC_REASON::NONE;
+			}
+
+			const auto stopStart = std::chrono::steady_clock::now();
+			session->Request_Close();
+			sender.join();
+			session->Stop();
+			boundedStop = std::chrono::steady_clock::now() - stopStart < std::chrono::milliseconds(1500);
+
+			if (!resumeReader)
+			{
+				completedCorrectly =
+					finished.load() && !sent &&
+					session->Get_CloseDiagnostic().eReason == SESSION_DIAGNOSTIC_REASON::SERVER_APPLICATION_CLOSE;
+			}
+		}
+
+		if (session)
+		{
+			session->Stop();
+		}
+
+		session.reset();
+		Close_TestSocket(sessionSocket);
+		Close_TestSocket(peerSocket);
+		tests.Require(
+			ready && remainedOpen && completedCorrectly && boundedStop,
+			resumeReader ? "Resume a 750ms-stalled byte stream without disconnect, missing bytes, or duplicates"
+						 : "Keep a non-draining peer connected until explicit cancellation and stop promptly");
+	}
+
+	{
+		CWinSockContext winSock;
+		SOCKET sessionSocket = INVALID_SOCKET, peerSocket = INVALID_SOCKET;
+		bool ready = winSock.Initialize() && Create_LoopbackSocketPair(sessionSocket, peerSocket);
+		CTransportEvents packetEvents;
+		auto& received = packetEvents.Received;
+		unique_ptr<CClientSession> session;
+
+		if (ready)
+		{
+
+			session = make_unique<CClientSession>(90011u, sessionSocket, packetEvents);
+			sessionSocket = INVALID_SOCKET;
+			ready = session->Start();
+		}
+
+		bool idleSurvived = false, receivedAfterIdle = false;
+
+		if (ready)
+		{
+			std::this_thread::sleep_for(std::chrono::milliseconds(350));
+			idleSurvived = session->Get_CloseDiagnostic().eReason == SESSION_DIAGNOSTIC_REASON::NONE;
+			vector<uint8_t> frame;
+			const array<uint8_t, 1> payload{0x2au};
+
+			receivedAfterIdle =
+				Build_Packet_Frame(PACKET_TYPE::C2S_MOVE, payload, frame) &&
+				::send(peerSocket, reinterpret_cast<const char*>(frame.data()), static_cast<int>(frame.size()), 0) ==
+					static_cast<int>(frame.size()) &&
+				Wait_Until(std::chrono::milliseconds(1500), &CSessionTransportChecks::Observed_Once, received);
+		}
+
+		if (session)
+		{
+			session->Stop();
+		}
+
+		session.reset();
+		Close_TestSocket(sessionSocket);
+		Close_TestSocket(peerSocket);
+		// 아무 데이터가 없는 준비 확인을 여러 번 거친 뒤 완전한 프레임을 보낸다.
+		// 잠시 읽을 내용이 없는 상태를 연결 종료로 처리했다면 뒤의 프레임은 도착하지 않는다.
+		tests.Require(
+			ready && idleSurvived && receivedAfterIdle,
+			"Nonblocking receiver survives idle readiness polls and dispatches the next complete frame");
+	}
+
+	{
+		CWinSockContext winSock;
+		SOCKET sessionSocket = INVALID_SOCKET;
+		SOCKET peerSocket = INVALID_SOCKET;
+		const bool socketReady = winSock.Initialize() && Create_LoopbackSocketPair(sessionSocket, peerSocket);
+		CTransportEvents events;
+		auto& closedCount = events.Closed;
+		unique_ptr<CClientSession> session;
+
+		if (socketReady)
+		{
+
+			session = make_unique<CClientSession>(90006u, sessionSocket, events);
+			sessionSocket = INVALID_SOCKET;
+		}
+
+		const bool started = socketReady && session->Start();
+		bool reliableFlushedBeforeClose = false;
+		bool rejectedLateEnqueue = false;
+		bool shutdownWasBounded = false;
+
+		if (started)
+		{
+			const array<uint8_t, 1u> payload{0x46u};
+			const bool queued = session->Send_Frame(PACKET_TYPE::S2C_ENTER_REJECTED, payload);
+			session->Request_Close_After_Flush();
+			RECEIVED_TEST_FRAME received{};
+
+			reliableFlushedBeforeClose = queued && Receive_TestFrame(peerSocket, received) &&
+										 PACKET_TYPE::S2C_ENTER_REJECTED == received.packetType &&
+										 1u == received.payload.size() && payload.front() == received.payload.front() &&
+										 Wait_Until(
+											 std::chrono::milliseconds(1500),
+											 &CSessionTransportChecks::Has_Stopped,
+											 *session,
+											 closedCount);
+			rejectedLateEnqueue = !session->Send_Frame(PACKET_TYPE::S2C_CHAT, payload);
+
+			const auto shutdownStart = std::chrono::steady_clock::now();
+			session->Stop();
+			shutdownWasBounded = std::chrono::steady_clock::now() - shutdownStart < std::chrono::milliseconds(3000);
+		}
+		else if (session)
+		{
+			session->Stop();
+		}
+
+		session.reset();
+		Close_TestSocket(sessionSocket);
+		Close_TestSocket(peerSocket);
+		tests.Require(
+			started && reliableFlushedBeforeClose && rejectedLateEnqueue && shutdownWasBounded &&
+				1u == closedCount.load(),
+			"Flush a terminal reliable frame before sender-owned graceful close");
+	}
+	{
+		CWinSockContext winSock;
+		SOCKET sessionSocket = INVALID_SOCKET, peerSocket = INVALID_SOCKET;
+		bool ready = winSock.Initialize() && Create_LoopbackSocketPair(sessionSocket, peerSocket);
+
+		if (ready)
+		{
+			const int bufferBytes = 1024;
+			ready = SOCKET_ERROR != ::setsockopt(
+										sessionSocket,
+										SOL_SOCKET,
+										SO_SNDBUF,
+										reinterpret_cast<const char*>(&bufferBytes),
+										sizeof(bufferBytes)) &&
+					SOCKET_ERROR != ::setsockopt(
+										peerSocket,
+										SOL_SOCKET,
+										SO_RCVBUF,
+										reinterpret_cast<const char*>(&bufferBytes),
+										sizeof(bufferBytes));
+		}
+
+		CTransportEvents events;
+		auto& closedCount = events.Closed;
+		unique_ptr<CClientSession> session;
+
+		if (ready)
+		{
+
+			session = make_unique<CClientSession>(90012u, sessionSocket, events);
+			sessionSocket = INVALID_SOCKET;
+			ready = session->Configure_TransportOptions();
+		}
+
+		// Fill the real kernel stream before the sender starts. This keeps the
+		// production outbound queue within its ordinary frame and byte bounds.
+		bool backpressured = false;
+
+		if (ready)
+		{
+			vector<uint8_t> filler(MAX_PACKET_BYTES, 0x2au);
+			const auto fillUntil = std::chrono::steady_clock::now() + std::chrono::milliseconds(350);
+			size_t filledBytes = 0u;
+
+			while (std::chrono::steady_clock::now() < fillUntil && filledBytes < 16u * 1024u * 1024u)
+			{
+				const int sent = ::send(
+					session->m_hClientSocket.load(),
+					reinterpret_cast<const char*>(filler.data()),
+					static_cast<int>(filler.size()),
+					0);
+
+				backpressured = SOCKET_ERROR == sent && WSAEWOULDBLOCK == ::WSAGetLastError();
+
+				if (sent > 0)
+				{
+					filledBytes += static_cast<size_t>(sent);
+				}
+				else if (!backpressured)
+				{
+					ready = false;
+					break;
+				}
+				else
+				{
+					std::this_thread::sleep_for(std::chrono::milliseconds(10));
+				}
+			}
+
+			ready = ready && backpressured && session->Start();
+		}
+
+		bool activeBeforeClose = false, expiredOnce = false, firstDeadlineRetained = false;
+		bool reasonRetained = false, boundedStop = false;
+
+		if (ready)
+		{
+			const array<uint8_t, 1u> payload{0x46u};
+			const bool queued = session->Send_Frame(PACKET_TYPE::S2C_ENTER_REJECTED, payload);
+			std::this_thread::sleep_for(std::chrono::milliseconds(350));
+			activeBeforeClose = queued && !session->Is_Closing() && session->m_isSendRunning.load() &&
+								session->Get_OutboundMetrics().iSentFrameCount == 0u;
+
+			const auto drainStart = std::chrono::steady_clock::now();
+			session->Request_Close_After_Flush(
+				SESSION_DIAGNOSTIC_REASON::SERVER_EXPECTED_ROOM_FULL,
+				0,
+				"ROOM_FULL terminal drain fixture");
+
+			const auto firstStart = session->m_iTerminalDrainStartTicks.load();
+			std::this_thread::sleep_for(std::chrono::milliseconds(500));
+			session->Request_Close_After_Flush();
+			firstDeadlineRetained = firstStart != 0u && firstStart == session->m_iTerminalDrainStartTicks.load();
+
+			expiredOnce = Wait_Until(
+				std::chrono::milliseconds(2500),
+				&CSessionTransportChecks::Has_Stopped,
+				*session,
+				closedCount);
+
+			const auto elapsed = std::chrono::steady_clock::now() - drainStart;
+			expiredOnce =
+				expiredOnce &&
+				elapsed >= std::chrono::milliseconds(CClientSession::TERMINAL_DRAIN_TIMEOUT_MILLISECONDS - 100u) &&
+				elapsed < std::chrono::milliseconds(CClientSession::TERMINAL_DRAIN_TIMEOUT_MILLISECONDS + 1000u);
+
+			const auto diagnostic = session->Get_CloseDiagnostic();
+			reasonRetained = diagnostic.eReason == SESSION_DIAGNOSTIC_REASON::SERVER_EXPECTED_ROOM_FULL &&
+							 diagnostic.iNativeErrorCode == 0 &&
+							 diagnostic.strContext == "ROOM_FULL terminal drain fixture" &&
+							 session->Get_OutboundMetrics().iSendFailureCount == 0u;
+
+			const auto stopStart = std::chrono::steady_clock::now();
+			session->Stop();
+			boundedStop = std::chrono::steady_clock::now() - stopStart < std::chrono::milliseconds(1500);
+		}
+
+		if (session)
+		{
+			session->Stop();
+		}
+
+		session.reset();
+		Close_TestSocket(sessionSocket);
+		Close_TestSocket(peerSocket);
+		tests.Require(
+			ready && activeBeforeClose && expiredOnce && firstDeadlineRetained && reasonRetained && boundedStop &&
+				closedCount.load() == 1u,
+			"Bound only an explicitly requested terminal drain and preserve ROOM_FULL with one close notification");
+	}
+	{
+		CTransportEvents events;
+		auto& closedCount = events.Closed;
+
+		CClientSession session{90007u, INVALID_SOCKET, events};
+		session.m_isSendRunning.store(true);
+		session.Request_Close_After_Flush();
+		session.Request_Close();
+		session.Sender_Loop();
+		session.Notify_Closed();
+		tests.Require(
+			1u == closedCount.load() && !session.m_isSendRunning.load() && session.m_hasSenderExited,
+			"Notify close exactly once when a hard stop overtakes graceful flush");
+	}
+	{
+		CWinSockContext winSock;
+		SOCKET sessionSocket = INVALID_SOCKET;
+		SOCKET peerSocket = INVALID_SOCKET;
+		const bool socketReady = winSock.Initialize() && Create_LoopbackSocketPair(sessionSocket, peerSocket);
+		CTransportEvents events;
+		auto& closedCount = events.Closed;
+		unique_ptr<CClientSession> session;
+		bool senderStarted = false;
+
+		if (socketReady)
+		{
+
+			session = make_unique<CClientSession>(90005u, sessionSocket, events);
+			sessionSocket = INVALID_SOCKET;
+			senderStarted = session->Configure_TransportOptions();
+
+			if (senderStarted)
+			{
+				{
+					scoped_lock lock{session->m_OutboundMutex};
+					session->m_hasSenderExited = false;
+				}
+				session->m_isSendRunning.store(true);
+
+				try
+				{
+					session->m_SendThread = thread(&CClientSession::Sender_Loop, session.get());
+				}
+				catch (...)
+				{
+					senderStarted = false;
+				}
+			}
+		}
+
+		bool sendFailureWasIsolated = false;
+		bool sendFailureWasClassified = false;
+		bool shutdownWasBounded = false;
+
+		if (senderStarted)
+		{
+			Abort_TestSocket(peerSocket);
+
+			const array<uint8_t, 1u> payload{31u};
+			const bool queued = session->Send_Frame(PACKET_TYPE::S2C_CHAT, payload);
+
+			sendFailureWasIsolated = queued && Wait_Until(
+												   std::chrono::milliseconds(1500),
+												   &CSessionTransportChecks::Has_SendFailure,
+												   *session,
+												   closedCount);
+
+			const CLIENT_SESSION_CLOSE_DIAGNOSTIC diagnostic = session->Get_CloseDiagnostic();
+			sendFailureWasClassified = SESSION_DIAGNOSTIC_REASON::SERVER_SEND_ERROR_OR_TIMEOUT == diagnostic.eReason &&
+									   0 != diagnostic.iNativeErrorCode && !diagnostic.strContext.empty();
+
+			const auto shutdownStart = std::chrono::steady_clock::now();
+			session->Stop();
+			shutdownWasBounded = std::chrono::steady_clock::now() - shutdownStart < std::chrono::milliseconds(3000);
+		}
+		else if (session)
+		{
+			session->Stop();
+		}
+
+		session.reset();
+		Close_TestSocket(sessionSocket);
+		Close_TestSocket(peerSocket);
+		tests.Require(
+			socketReady && senderStarted && sendFailureWasIsolated && sendFailureWasClassified && shutdownWasBounded &&
+				1u == closedCount.load(),
+			"Isolate a sender socket failure to its session and notify close exactly once");
+	}
+	{
+		/* 큰 테스트 room 상태를 호출 stack에 쌓지 않도록 unique_ptr로 heap에 둔다. */
+		auto roomStorage = make_unique<CGameRoom>(WORLD_ID::TRAINING_GROUND);
+		CGameRoom& room = *roomStorage;
+
+		const bool enqueued = room.Is_Ready() && room.Enqueue(CSessionTransportChecks::Move_Command(1u, 1u)) &&
+							  room.Enqueue(CSessionTransportChecks::Skill_Command(2u, 10u)) &&
+							  room.Enqueue(CSessionTransportChecks::Move_Command(1u, 2u)) &&
+							  room.Enqueue(CSessionTransportChecks::Skill_Command(1u, 20u)) &&
+							  room.Enqueue(CSessionTransportChecks::Move_Command(1u, 3u)) &&
+							  room.Enqueue(CSessionTransportChecks::Aim_Command(1u, 30u, 34590u)) &&
+							  room.Enqueue(CSessionTransportChecks::Aim_Command(1u, 31u, 34590u)) &&
+							  room.Enqueue(CSessionTransportChecks::Aim_Command(1u, 32u, 34580u));
+		const SERVER_ROOM_PERFORMANCE_METRICS metrics = room.Get_PerformanceMetrics();
+		const bool preservedBarriers =
+			6u == room.m_InboundCommands.size() &&
+			ROOM_COMMAND_TYPE::USE_SKILL == room.m_InboundCommands[0u].Get_Type() &&
+			2u == room.m_InboundCommands[0u].iSessionId &&
+			ROOM_COMMAND_TYPE::MOVE == room.m_InboundCommands[1u].Get_Type() &&
+			2u == room.m_InboundCommands[1u].Get_Message<C2S_MOVE>().iClientSequence &&
+			ROOM_COMMAND_TYPE::USE_SKILL == room.m_InboundCommands[2u].Get_Type() &&
+			ROOM_COMMAND_TYPE::MOVE == room.m_InboundCommands[3u].Get_Type() &&
+			3u == room.m_InboundCommands[3u].Get_Message<C2S_MOVE>().iClientSequence &&
+			ROOM_COMMAND_TYPE::UPDATE_SKILL_AIM == room.m_InboundCommands[4u].Get_Type() &&
+			31u == room.m_InboundCommands[4u].Get_Message<C2S_UPDATE_SKILL_AIM>().iClientSequence &&
+			ROOM_COMMAND_TYPE::UPDATE_SKILL_AIM == room.m_InboundCommands[5u].Get_Type() &&
+			34580u == room.m_InboundCommands[5u].Get_Message<C2S_UPDATE_SKILL_AIM>().iSkillId;
+
+		tests.Require(
+			enqueued && preservedBarriers && 1u == metrics.iCoalescedMoveCommandCount &&
+				1u == metrics.iCoalescedAimCommandCount,
+			"Coalesce only same-stream movement and aim without crossing a same-session reliable barrier");
+	}
+}
+
+NS_END

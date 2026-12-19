@@ -1,0 +1,5922 @@
+#include "ServerGameplayContractTests_Runner.h"
+#include "Server_Defines.h"
+#include "GameRoom.h"
+#include "ClientSession.h"
+#include "KoukuSaydonBrain.h"
+#include "ServerApp.h"
+#include <Windows.h>
+#include "Gameplay/KoukuArenaReadyAreas.h"
+#include "Network/PacketReader.h"
+#include "Network/PacketWriter.h"
+
+using namespace LostArk::Shared;
+
+NS_BEGIN(LostArk::Server)
+
+// 검사 호출 · main(Main.cpp)
+int CServerGameplayContractRunner::Run_KoukuRaid()
+{
+	int result = 1;
+
+	struct TEST_EXECUTE final
+	{
+		static void Run(void* opaque)
+		{
+			TESTS tests;
+
+			Run_KoukuRaidIntegration(tests);
+			CGameplayCatalog catalog;
+
+			if (catalog.Load())
+			{
+				Run_KoukuFearAndCounterContracts(tests, catalog);
+			}
+			else
+			{
+				tests.Require(false, "Load fear/counter catalog");
+			}
+
+			std::cout << "failures : " << tests.failures << '\n';
+			*static_cast<int*>(opaque) = tests.failures ? 1 : 0;
+		}
+	};
+
+	const auto execute = &TEST_EXECUTE::Run;
+
+	if (!Run_WithContractWorkerStack(execute, &result))
+	{
+		return 1;
+	}
+
+	return result;
+}
+
+struct CServerGameplayContractRunner::CKoukuRaidChecks final
+{
+	static bool Matches_IncomingDamage(
+		const SERVER_PLAYER& player,
+		uint32_t initialHp,
+		uint32_t baseline,
+		size_t expectedCount,
+		const vector<DAMAGE_EVENT>& hits)
+	{
+		uint64_t amount = 0u;
+		size_t count = 0u;
+
+		for (const auto& event : hits)
+		{
+			if (event.iTargetNetEntityId != player.iNetEntityId)
+			{
+				continue;
+			}
+
+			if (event.isOutgoing || event.eHitFlag != DAMAGE_HIT_FLAG::NORMAL ||
+				event.iAmount < baseline - baseline / 10u || event.iAmount > baseline + baseline / 10u)
+			{
+				return false;
+			}
+
+			amount += event.iAmount;
+			++count;
+		}
+
+		return count == expectedCount && player.iIncomingDamageSampleSerial == expectedCount &&
+			   player.iCurrentHp <= initialHp && amount == initialHp - player.iCurrentHp;
+	}
+
+	static void Seed_Players(auto& room, auto& boss, MECHANIC_CARD_COLOR color)
+	{
+		room->m_Players.clear();
+
+		for (PLAYER_ID id = 1u; id <= 6u; ++id)
+		{
+			auto& p = room->m_Players[id];
+			p.iPlayerId = id;
+			p.iNetEntityId = 100u + id;
+			p.iCurrentHp = p.iMaximumHp = 1000u * id;
+			p.isCombatReady = true;
+			p.eMechanicCardSymbol = id <= 4u ? static_cast<MECHANIC_CARD_SYMBOL>(id) : MECHANIC_CARD_SYMBOL::NONE;
+			p.eMechanicCardColor = color;
+			p.bPatternBound = id == 2u || id == 3u;
+			p.iPatternBindOwnerNetEntityId = p.bPatternBound ? boss.iNetEntityId : INVALID_NET_ENTITY_ID;
+			p.iPatternBindSequence = p.bPatternBound ? boss.iPatternSequence : 0u;
+
+			if (id == 5u)
+			{
+				p.fPositionX = 100.f;
+			}
+		}
+	}
+
+	static size_t Remove_Pulses(auto& trigger, auto& entries)
+	{
+		const size_t oldSize = entries.size();
+
+		for (auto it = entries.begin(); it != entries.end();)
+		{
+			const auto& event = *it;
+
+			if (event.strHitId != trigger.strContactVisualId)
+			{
+				it = entries.erase(it);
+			}
+			else
+			{
+				++it;
+			}
+		}
+
+		return oldSize - entries.size();
+	}
+
+	static bool Has_Windows(auto first, auto last)
+	{
+
+		for (auto it = first; it != last; ++it)
+		{
+			const auto& window = *it;
+
+			if (window.bOpened && !window.bClosed && window.iFreePlayerNetEntityId)
+			{
+				return false;
+			}
+		}
+
+		return true;
+	}
+
+	static std::ptrdiff_t Count_Players(auto first, auto last)
+	{
+		std::ptrdiff_t count = 0;
+
+		for (auto it = first; it != last; ++it)
+		{
+			const auto& player = *it;
+
+			if (player.eControlKind == PLAYER_CONTROL_KIND::HUMAN && player.isPatternBound)
+			{
+				++count;
+			}
+		}
+
+		return count;
+	}
+
+	static bool Has_Entities(auto first, auto last)
+	{
+
+		for (auto it = first; it != last; ++it)
+		{
+			const auto& entity = *it;
+
+			if (entity.strPatternId == "KOUKUSAYDON_G1_PATTERN_78")
+			{
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	static size_t Remove_Players(const auto& count, auto& entries)
+	{
+		const size_t oldSize = entries.size();
+
+		for (auto it = entries.begin(); it != entries.end();)
+		{
+			const auto& row = *it;
+
+			if (row.first > count)
+			{
+				it = entries.erase(it);
+			}
+			else
+			{
+				++it;
+			}
+		}
+
+		return oldSize - entries.size();
+	}
+
+	static void Seed_Roster(auto& room, auto& spawn, auto& boss, auto& dice, unsigned count)
+	{
+		CKoukuRaidChecks::Seed_Players(room, boss, MECHANIC_CARD_COLOR::BLACK);
+
+		CKoukuRaidChecks::Remove_Players(count, room->m_Players);
+		room->m_PlayerIdBySessionId.clear();
+
+		for (auto& [id, player] : room->m_Players)
+		{
+			player.Clear_PatternBindStatus();
+			player.fMoveSpeed = 5.f;
+			player.fPositionX = spawn->fPositionX;
+			player.fPositionY = spawn->fPositionY;
+			player.fPositionZ = spawn->fPositionZ;
+			room->m_PlayerIdBySessionId[500u + id] = id;
+		}
+
+		room->m_CombatObjectRuntime.Reset();
+		room->m_CombatObjectRuntime.Discard_PendingLifecycle();
+		room->m_KoukuSaydonPatternTest.Members.clear();
+		room->m_KoukuSaydonPatternTest.Members.emplace_back();
+		auto& member = room->m_KoukuSaydonPatternTest.Members.back();
+		member.iBossEntityId = boss.iNetEntityId;
+		member.iPatternSequence = boss.iPatternSequence;
+		CKoukuSaydonLogicRuntime::Build(*dice, boss, 100u, member.LogicLedger);
+	}
+
+	static std::ptrdiff_t Count_Players2(auto first, auto last)
+	{
+		std::ptrdiff_t count = 0;
+
+		for (auto it = first; it != last; ++it)
+		{
+			const auto& row = *it;
+
+			if (row.second.bPatternBound)
+			{
+				++count;
+			}
+		}
+
+		return count;
+	}
+
+	static auto Bound_Count(auto& room)
+	{
+
+		return CKoukuRaidChecks::Count_Players2(room->m_Players.begin(), room->m_Players.end());
+	}
+
+	static void Update(
+		auto& boss, auto& dice, auto& ledger, auto& room, auto& catalog, auto& damage, auto& output, unsigned tick)
+	{
+		CKoukuSaydonLogicRuntime::Update(
+			boss,
+			*dice,
+			ledger,
+			room->m_Players,
+			catalog,
+			nullptr,
+			tick,
+			damage,
+			output,
+			&room->m_ServerNavigation);
+	}
+
+	static auto Find_Players(const auto& freeId, auto first, auto last)
+	{
+
+		for (auto it = first; it != last; ++it)
+		{
+			const auto& row = *it;
+
+			if (row.second.iNetEntityId == freeId)
+			{
+				return it;
+			}
+		}
+
+		return last;
+	}
+
+	static bool Check_Players(auto first, auto last)
+	{
+
+		for (auto it = first; it != last; ++it)
+		{
+			const auto& row = *it;
+
+			if (!(row.second.isCombatReady))
+			{
+				return false;
+			}
+		}
+
+		return true;
+	}
+
+	static auto Find_Players2(auto first, auto last)
+	{
+
+		for (auto it = first; it != last; ++it)
+		{
+			const auto& row = *it;
+
+			if (row.second.bPatternBound)
+			{
+				return it;
+			}
+		}
+
+		return last;
+	}
+
+	static bool Has_Windows2(auto first, auto last)
+	{
+
+		for (auto it = first; it != last; ++it)
+		{
+			const auto& window = *it;
+
+			if (window.iFreePlayerNetEntityId != INVALID_NET_ENTITY_ID)
+			{
+				return false;
+			}
+		}
+
+		return true;
+	}
+
+	static bool Check_Players2(auto first, auto last)
+	{
+
+		for (auto it = first; it != last; ++it)
+		{
+			const auto& row = *it;
+
+			if (!(row.second.iPatternBindOwnerNetEntityId == 999u))
+			{
+				return false;
+			}
+		}
+
+		return true;
+	}
+
+	static size_t Remove_Players2(const auto& count, auto& entries)
+	{
+		const size_t oldSize = entries.size();
+
+		for (auto it = entries.begin(); it != entries.end();)
+		{
+			const auto& row = *it;
+
+			if (row.first > count)
+			{
+				it = entries.erase(it);
+			}
+			else
+			{
+				++it;
+			}
+		}
+
+		return oldSize - entries.size();
+	}
+
+	static void Seed(auto& room, auto& count, auto& boss, auto& selected, auto& baseTick)
+	{
+		CKoukuRaidChecks::Seed_Players(room, boss, MECHANIC_CARD_COLOR::BLACK);
+
+		CKoukuRaidChecks::Remove_Players2(count, room->m_Players);
+
+		for (auto& [id, player] : room->m_Players)
+		{
+			player.Clear_PatternBindStatus();
+			player.fPositionX = 40.f + id * 5.f;
+			player.fPositionY = 0.f;
+			player.fPositionZ = 40.f;
+		}
+
+		auto& guide = room->m_Players[99u];
+		guide.iPlayerId = 99u;
+		guide.iNetEntityId = 199u;
+		guide.iCurrentHp = guide.iMaximumHp = 1000u;
+		guide.isCombatReady = true;
+		guide.eControlKind = PLAYER_CONTROL_KIND::GUIDE_AI;
+		guide.fPositionX = guide.fPositionZ = 1000.f;
+		room->m_CombatObjectRuntime.Reset();
+		room->m_CombatObjectRuntime.Discard_PendingLifecycle();
+		boss.strPatternId = selected->strPatternId;
+		boss.iPatternSequence = 1000u + count;
+		boss.iPatternTargetEntityId = boss.iTargetEntityId = INVALID_NET_ENTITY_ID;
+		boss.iCurrentHp = 100u;
+		boss.eAction = SERVER_ENTITY_ACTION::IDLE;
+		boss.fPositionX = boss.fPositionY = boss.fPositionZ = 0.f;
+		room->m_KoukuSaydonPatternTest = {};
+		room->m_KoukuSaydonPatternTest.Members.emplace_back();
+		auto& member = room->m_KoukuSaydonPatternTest.Members.back();
+		member.PatternIds = {selected->strPatternId};
+		member.iPatternIndex = 0u;
+		member.iBossEntityId = boss.iNetEntityId;
+		member.iPatternSequence = boss.iPatternSequence;
+		CKoukuSaydonLogicRuntime::Build(*selected, boss, baseTick, member.LogicLedger);
+		room->m_iServerTick = baseTick;
+	}
+
+	static void Update2(auto& room, auto& boss, auto& selected, auto& catalog, uint32_t tick)
+	{
+		room->m_iServerTick = tick;
+		auto& ledger = room->m_KoukuSaydonPatternTest.Members.back().LogicLedger;
+		KOUKUSAYDON_LOGIC_OUTPUT output;
+		vector<DAMAGE_EVENT> damage;
+		CKoukuSaydonLogicRuntime::Update(
+			boss,
+			*selected,
+			ledger,
+			room->m_Players,
+			catalog,
+			nullptr,
+			tick,
+			damage,
+			output);
+		room->Update_KoukuPlayerTargets(boss, *selected, ledger, catalog, tick);
+	}
+
+	static std::ptrdiff_t Count_Players3(auto first, auto last)
+	{
+		std::ptrdiff_t count = 0;
+
+		for (auto it = first; it != last; ++it)
+		{
+			const auto& row = *it;
+
+			if (row.second.bPatternBound)
+			{
+				++count;
+			}
+		}
+
+		return count;
+	}
+
+	static auto Bound(auto& room)
+	{
+
+		return CKoukuRaidChecks::Count_Players3(room->m_Players.begin(), room->m_Players.end());
+	}
+
+	static auto Find_Players3(const auto& freeId, auto first, auto last)
+	{
+
+		for (auto it = first; it != last; ++it)
+		{
+			const auto& row = *it;
+
+			if (row.second.iNetEntityId == freeId && row.second.Is_Human())
+			{
+				return it;
+			}
+		}
+
+		return last;
+	}
+
+	static bool Check_Cards(const auto& freeId, auto first, auto last)
+	{
+
+		for (auto it = first; it != last; ++it)
+		{
+			const auto& card = *it;
+
+			if (!(card.iLockedTargetNetEntityId == freeId))
+			{
+				return false;
+			}
+		}
+
+		return true;
+	}
+
+	static auto Find_Players4(auto first, auto last)
+	{
+
+		for (auto it = first; it != last; ++it)
+		{
+			const auto& row = *it;
+
+			if (row.second.bPatternBound)
+			{
+				return it;
+			}
+		}
+
+		return last;
+	}
+
+	static bool Has_AfterContact(const auto& interceptedId, auto first, auto last)
+	{
+
+		for (auto it = first; it != last; ++it)
+		{
+			const auto& card = *it;
+
+			if (card.iCombatObjectId == interceptedId)
+			{
+				return false;
+			}
+		}
+
+		return true;
+	}
+
+	static SERVER_WORLD_ENTITY* Get_Boss(auto& room, auto& bossId)
+	{
+		const auto found = std::ranges::find(room->m_WorldEntities, bossId, &SERVER_WORLD_ENTITY::iNetEntityId);
+
+		return found == room->m_WorldEntities.end() ? nullptr : &*found;
+	}
+
+	static void Tick(auto& room)
+	{
+		room->Update_WorldEntities(1.f / 30.f);
+		++room->m_iServerTick;
+	}
+
+	static void Advance(auto& room, unsigned target)
+	{
+		while (room->m_iServerTick < target)
+		{
+			CKoukuRaidChecks::Tick(room);
+		}
+	}
+
+	static auto Close(float a, float b)
+	{
+		return std::abs(std::remainder(a - b, 360.f)) < .001f;
+	}
+
+	static bool Old_ActorPreserved(auto& room, auto& oldBossId, auto& gate, auto& oldBossHp)
+	{
+		for (const auto& entity : room->m_WorldEntities)
+		{
+			if (entity.iNetEntityId == oldBossId && entity.strPlacementId == gate->strPrimaryBossPlacementId &&
+				entity.iCurrentHp == oldBossHp)
+			{
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	static std::ptrdiff_t Count_WorldEntities(auto& gate, auto first, auto last)
+	{
+		std::ptrdiff_t count = 0;
+
+		for (auto it = first; it != last; ++it)
+		{
+			const auto& entity = *it;
+
+			if (entity.strPlacementId == gate->strPrimaryBossPlacementId)
+			{
+				++count;
+			}
+		}
+
+		return count;
+	}
+
+	static void Begin(
+		auto& tests, CGameRoom& room, const SESSION_ID session, const C2S_DEBUG_KOUKUSAYDON_RAID_REQUEST& request)
+	{
+#ifdef _DEBUG
+		room.Handle_KoukuRaidRequest(session, request);
+#else
+		// The Release entry collider calls this same admission consumer. Debug START stays rejected.
+		string reason;
+		// 시험 전용 재생 목록을 만들지 않고 실제로 게시된 레이드의 입장을 승인받는다.
+		// 뒤따르는 준비·종료 검사가 같은 게시 리비전을 사용하는 전제다.
+		tests.Require(
+			room.Begin_KoukuRaidPreparation(session, request, reason),
+			"Release entry admission pins the actual published raid");
+#endif
+	}
+
+	static bool Check_WorldEntities(auto first, auto last)
+	{
+
+		for (auto it = first; it != last; ++it)
+		{
+			const auto& boss = *it;
+
+			if (!(boss.strPatternId.empty() && boss.eAction == SERVER_ENTITY_ACTION::IDLE))
+			{
+				return false;
+			}
+		}
+
+		return true;
+	}
+
+	static void Finish_EntryIdle(auto& tests, CGameRoom& room)
+	{
+		auto& run = room.m_KoukuRaid.Get_Run();
+
+		if (run.State.ePhase != KOUKUSAYDON_RAID_PHASE::COMBAT || run.bEntryRunning)
+		{
+			return;
+		}
+
+		const auto start = run.State.iStartTick;
+		tests.Require(
+			run.iNextEntryTick == start + 90u && !run.bEntryRunning,
+			"Every gate enters combat with a three-second idle before its first flow entry");
+		room.m_iServerTick = run.iNextEntryTick - 1u;
+		room.Update_KoukuRaid(room.m_iServerTick);
+
+		// 입장 대기 3초의 마지막 한 틱 전에는 첫 공격을 막아야 한다.
+		// 아래의 정확한 시작 틱과 짝을 지어 조기 실행과 한 틱 지연을 모두 검출한다.
+		tests.Require(
+			!run.bEntryRunning &&
+				CKoukuRaidChecks::Check_WorldEntities(room.m_WorldEntities.begin(), room.m_WorldEntities.end()),
+			"The first attack cannot begin one tick before the entry idle ends");
+		room.m_iServerTick = run.iNextEntryTick;
+		room.Update_KoukuRaid(room.m_iServerTick);
+		tests.Require(run.bEntryRunning, "The first authored flow entry starts at the three-second boundary");
+	}
+
+	static bool Has_WorldEntities(auto& bossId, auto first, auto last)
+	{
+
+		for (auto it = first; it != last; ++it)
+		{
+			const auto& entity = *it;
+
+			if (entity.iNetEntityId == bossId && entity.iCurrentHp)
+			{
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	static auto Laser(const KOUKU_RAID_FLOW_ENTRY& entry)
+	{
+		return entry.strTargetId == "KOUKUSAYDON_G1_PATTERN_123";
+	}
+
+	static bool Reject_Advance(auto& failedTick, auto& tick, auto& advanceFailure, const char* reason)
+	{
+		failedTick = tick;
+		advanceFailure = reason;
+
+		return false;
+	}
+
+	static bool Check_Players3(auto first, auto last)
+	{
+
+		for (auto it = first; it != last; ++it)
+		{
+			const auto& pair = *it;
+
+			if (!(pair.second.iCurrentHp && pair.second.eAction != PLAYER_ACTION_STATE::DEAD))
+			{
+				return false;
+			}
+		}
+
+		return true;
+	}
+
+	static bool Advance2(
+		auto& room,
+		auto& tick,
+		auto& failedTickContext,
+		auto& advanceFailureContext,
+		auto& run,
+		auto& completed,
+		auto& raidEpoch,
+		auto& boardOwner,
+		auto& boardEpoch,
+		auto& stableOwner,
+		auto& previousRequest,
+		auto& exactRequests,
+		auto& gate,
+		bool normalOnly)
+	{
+		room.m_iServerTick = tick;
+		room.m_TickDamageEvents.clear();
+
+		// Isolate ordinary attrition without masking the actual 30-second line reward.
+		// The special must still emit its exact successful thirteen-bar damage event.
+		for (auto& [id, player] : room.m_Players)
+		{
+			if (!player.iCurrentHp || player.eAction == PLAYER_ACTION_STATE::DEAD)
+			{
+				return CKoukuRaidChecks::Reject_Advance(
+					failedTickContext,
+					tick,
+					advanceFailureContext,
+					"player already dead");
+			}
+
+			player.iCurrentHp = player.iMaximumHp = 100000000u;
+
+			if (normalOnly)
+			{
+				player.iInvulnerableEndTick = tick + 60000u;
+			}
+			else if (
+				!player.iInvulnerableEndTick ||
+				CKoukuSaydonLogicRuntime::Has_ReachedTick(tick, player.iInvulnerableEndTick))
+			{
+				player.iInvulnerableEndTick = tick + 1u;
+			}
+		}
+
+		if (room.m_KoukuBingo.Duration.iOwnerId)
+		{
+			room.m_KoukuBingo.Duration.iNextHammerTick = tick + 60000u;
+
+			if (normalOnly)
+			{
+				room.m_KoukuBingo.Duration.iNextBombTick = tick + 60000u;
+			}
+		}
+
+		room.Prepare_KoukuTestTick(tick);
+		room.Update_KoukuPatternTails(tick);
+		room.Update_KoukuBingo(tick);
+		auto* boss = room.Find_KoukuSaydonArenaBoss("boss.koukusaydon.bingo.saydon", "BOSS_KOUKUSAYDON_BINGO_SAYDON");
+
+		if (!boss)
+		{
+			return CKoukuRaidChecks::Reject_Advance(
+				failedTickContext,
+				tick,
+				advanceFailureContext,
+				"Bingo boss missing");
+		}
+
+		boss->iCurrentHp = boss->iMaximumHp;
+
+		if (!room.Update_KoukuSaydonBoss(*boss, tick))
+		{
+			return CKoukuRaidChecks::Reject_Advance(
+				failedTickContext,
+				tick,
+				advanceFailureContext,
+				"boss update rejected");
+		}
+
+		room.Commit_KoukuMechanicTriggers(tick);
+
+		if (normalOnly && run.bEntryRunning &&
+			room.m_KoukuSaydonPatternTest.ePhase == CGameRoom::KOUKUSAYDON_PATTERN_TEST_PHASE::INACTIVE)
+		{
+			const auto receipt = room.m_KoukuSaydonPatternTestReceiptBySessionId.find(run.iOwnerSessionId);
+
+			if (receipt == room.m_KoukuSaydonPatternTestReceiptBySessionId.end() || !receipt->second.LastLifecycle ||
+				receipt->second.LastLifecycle->eState != KOUKUSAYDON_PATTERN_TEST_LIFECYCLE_STATE::COMPLETED)
+			{
+				return CKoukuRaidChecks::Reject_Advance(
+					failedTickContext,
+					tick,
+					advanceFailureContext,
+					"normal entry has no completed receipt");
+			}
+
+			completed.push_back(run.State.strFlowEntryId);
+		}
+
+		room.Update_KoukuRaid(tick);
+
+		if (run.State.iRunEpoch != raidEpoch || run.State.strGateId != "BINGO" ||
+			run.State.ePhase != KOUKUSAYDON_RAID_PHASE::COMBAT)
+		{
+			return CKoukuRaidChecks::Reject_Advance(
+				failedTickContext,
+				tick,
+				advanceFailureContext,
+				"raid epoch, gate or phase changed");
+		}
+
+		if (!boardOwner && room.m_KoukuBingo.Duration.iOwnerId)
+		{
+			boardOwner = room.m_KoukuBingo.Duration.iOwnerId;
+			boardEpoch = room.m_KoukuBingo.iBoardEpoch;
+		}
+
+		stableOwner = stableOwner && boardOwner && room.m_KoukuBingo.Duration.iOwnerId == boardOwner &&
+					  room.m_KoukuBingo.iBoardEpoch == boardEpoch && boardEpoch == raidEpoch &&
+					  room.m_KoukuBingo.Duration.bEncounterOwned && !room.m_KoukuBingo.Duration.iEndTick;
+
+		if (run.iTestRequestSequence != previousRequest)
+		{
+			exactRequests = exactRequests && run.iTestRequestSequence > previousRequest;
+			previousRequest = run.iTestRequestSequence;
+
+			if (!run.bBingoSpecialRunning)
+			{
+				exactRequests = exactRequests && run.State.iFlowEntryIndex < gate->Entries.size() &&
+								run.State.strFlowEntryId == gate->Entries[run.State.iFlowEntryIndex].strEntryId &&
+								room.m_KoukuSaydonPatternTest.Request.strPatternId ==
+									gate->Entries[run.State.iFlowEntryIndex].strTargetId;
+			}
+		}
+
+		// Fake connections have no send worker; drain their frames like an acknowledging client.
+		for (auto& [id, weakSession] : room.m_Sessions)
+		{
+			if (const auto session = weakSession.lock())
+			{
+				session->m_OutboundFrames.clear();
+				session->m_iQueuedOutboundBytes = 0u;
+			}
+		}
+
+		if (!room.Is_Ready() || !CKoukuRaidChecks::Check_Players3(room.m_Players.begin(), room.m_Players.end()))
+		{
+			return CKoukuRaidChecks::Reject_Advance(
+				failedTickContext,
+				tick,
+				advanceFailureContext,
+				"room failed or a player died during this tick");
+		}
+
+		return true;
+	}
+
+	static auto Detonates(const BOSS_PATTERN_MECHANIC_TRIGGER& trigger)
+	{
+		return trigger.eKind == BOSS_PATTERN_MECHANIC_TRIGGER_KIND::BINGO_DETONATION;
+	}
+
+	static bool Has_OnSuccess(auto first, auto last)
+	{
+
+		for (auto it = first; it != last; ++it)
+		{
+			const auto& result = *it;
+
+			if (result.eKind == BOSS_PATTERN_LOGIC_RESULT_KIND::PLAYER_INVULNERABILITY && result.iDurationMs == 30000u)
+			{
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	static bool Has_LogicWindows2(auto first, auto last)
+	{
+
+		for (auto it = first; it != last; ++it)
+		{
+			const auto& window = *it;
+
+			if (window.eKind == BOSS_PATTERN_LOGIC_KIND::BINGO_COMPLETED_LINES && !window.iStartMs &&
+				window.iDurationMs == 32628u && window.iThreshold == 1u &&
+				CKoukuRaidChecks::Has_OnSuccess(window.OnSuccess.begin(), window.OnSuccess.end()))
+			{
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	static bool Has_LogicWindows(auto first, auto last)
+	{
+
+		for (auto it = first; it != last; ++it)
+		{
+			const auto& window = *it;
+
+			if (window.eKind == BOSS_PATTERN_LOGIC_KIND::GAZE_REAL_BOSS && window.iStartMs == 8567u &&
+				window.iDurationMs == 3261u && window.bGazeDuringWindow)
+			{
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	static bool Has_MechanicTriggers2(auto first, auto last)
+	{
+
+		for (auto it = first; it != last; ++it)
+		{
+			const auto& trigger = *it;
+
+			if (trigger.eKind == BOSS_PATTERN_MECHANIC_TRIGGER_KIND::BOSS_TELEPORT_FACE_CENTER && !trigger.iStartMs)
+			{
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	static bool Has_MechanicTriggers(auto first, auto last)
+	{
+
+		for (auto it = first; it != last; ++it)
+		{
+			const auto& trigger = *it;
+
+			if (CKoukuRaidChecks::Detonates(trigger) && trigger.iStartMs == 24828u && trigger.iDurationMs == 34u)
+			{
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	static bool Is_CheckLiveBeforeMatch(auto& room, const auto& old)
+	{
+		auto current = room.m_WorldEntities.begin();
+
+		for (; current != room.m_WorldEntities.end(); ++current)
+		{
+			const auto& entity = *current;
+
+			if (entity.iNetEntityId == old.iNetEntityId)
+			{
+				break;
+			}
+		}
+
+		return current != room.m_WorldEntities.end() && current->strPatternId == old.strPatternId &&
+			   current->iPatternSequence == old.iPatternSequence &&
+			   current->iPatternStageIndex == old.iPatternStageIndex &&
+			   current->iPatternStartTick == old.iPatternStartTick &&
+			   current->iActionStartTick == old.iActionStartTick && current->iCurrentHp == old.iCurrentHp &&
+			   current->eAction == old.eAction && current->fPositionX == old.fPositionX &&
+			   current->fPositionY == old.fPositionY && current->fPositionZ == old.fPositionZ &&
+			   current->fYawDegrees == old.fYawDegrees;
+	}
+
+	static bool Check_LiveBefore(auto& room, auto first, auto last)
+	{
+
+		for (auto it = first; it != last; ++it)
+		{
+			const auto& old = *it;
+
+			if (!(Is_CheckLiveBeforeMatch(room, old)))
+			{
+				return false;
+			}
+		}
+
+		return true;
+	}
+
+	static void Note_SpecialFailure(
+		auto& specialValid, auto& specialFailure, auto& failedTick, auto& tick, const char* reason)
+	{
+		if (!specialValid && specialFailure.empty())
+		{
+			specialFailure = reason;
+			failedTick = tick;
+		}
+	}
+
+	static bool Check_Players4(auto& tick, auto first, auto last)
+	{
+
+		for (auto it = first; it != last; ++it)
+		{
+			const auto& pair = *it;
+
+			if (!(pair.second.iInvulnerableEndTick == tick + CKoukuSaydonLogicRuntime::Ticks_FromMs(30000u)))
+			{
+				return false;
+			}
+		}
+
+		return true;
+	}
+
+	static std::ptrdiff_t Count_TickDamageEvents(auto& boss, auto first, auto last)
+	{
+		std::ptrdiff_t count = 0;
+
+		for (auto it = first; it != last; ++it)
+		{
+			const auto& event = *it;
+
+			if (boss->iMaximumHealthBars && event.isOutgoing && event.iTargetNetEntityId == boss->iNetEntityId &&
+				event.iAmount == uint64_t(boss->iMaximumHp) * 13u / boss->iMaximumHealthBars)
+			{
+				++count;
+			}
+		}
+
+		return count;
+	}
+
+	static void Verify_BingoFlow(auto& tests, CGameRoom& room, unsigned firstTick, bool verifySpecial)
+	{
+		auto& run = room.m_KoukuRaid.Get_Run();
+		const auto* gate = run.pCatalog ? run.pCatalog->Find_KoukuRaidGate("BINGO") : nullptr;
+
+		if (!gate || gate->Entries.empty())
+		{
+			tests.Require(false, "Bingo has its saved independent entries");
+			return;
+		}
+
+		auto loop = gate->Entries.begin();
+
+		for (; loop != gate->Entries.end(); ++loop)
+		{
+			const auto& entry = *loop;
+
+			if (entry.strEntryId == gate->strLoopStartEntryId)
+			{
+				break;
+			}
+		}
+
+		const bool savedFlowValid = gate->Entries.size() == 35u && loop != gate->Entries.end();
+		tests.Require(savedFlowValid, "Bingo publishes 35 independent entries with its exact stable loop start");
+
+		if (!savedFlowValid)
+		{
+			return;
+		}
+
+		vector<string> expected;
+		bool independent = true;
+
+		for (const auto& entry : gate->Entries)
+		{
+			string status;
+			const auto* pattern =
+				CKoukuSaydonBrain::Find_AnimationOnlyPattern(*run.pCatalog, entry.strTargetId, status);
+
+			independent = independent && !entry.bBundle && pattern && pattern->ParentChildren.empty();
+			expected.push_back(entry.strEntryId);
+		}
+
+		for (auto entry = loop; entry != gate->Entries.end(); ++entry)
+		{
+			expected.push_back(entry->strEntryId);
+		}
+
+		tests.Require(
+			independent && std::count_if(gate->Entries.begin(), loop, &CKoukuRaidChecks::Laser) == 1 &&
+				std::count_if(loop, gate->Entries.end(), &CKoukuRaidChecks::Laser) == 1,
+			"Bingo normal flow has independent patterns and one laser in both its prefix and repeated tail");
+
+		const auto raidEpoch = run.State.iRunEpoch;
+		NET_ENTITY_ID boardOwner = INVALID_NET_ENTITY_ID;
+		unsigned boardEpoch = 0u, previousRequest = 0u;
+		bool stableOwner = true, exactRequests = true;
+		vector<string> completed;
+		unsigned tick = firstTick, failedTick = 0u;
+		string advanceFailure;
+
+		bool advanced = true;
+
+		for (; tick < firstTick + 24000u && completed.size() < expected.size() && advanced; ++tick)
+		{
+			advanced = CKoukuRaidChecks::Advance2(
+				room,
+				tick,
+				failedTick,
+				advanceFailure,
+				run,
+				completed,
+				raidEpoch,
+				boardOwner,
+				boardEpoch,
+				stableOwner,
+				previousRequest,
+				exactRequests,
+				gate,
+				true);
+		}
+
+		tests.Require(
+			advanced && completed == expected && stableOwner && exactRequests,
+			"Actual Bingo flow completes its saved independent prefix and one full repeated tail while retaining raid and board ownership");
+
+		if (!advanced || completed != expected || !stableOwner || !exactRequests)
+		{
+			std::cout << "[RAID BINGO FLOW] completed=" << completed.size() << "/" << expected.size()
+					  << " entry=" << run.State.strFlowEntryId << " phase=" << unsigned(run.State.ePhase)
+					  << " failedTick=" << failedTick << " cause=" << advanceFailure
+					  << " reason=" << run.State.strReason << " status=" << room.m_strStatus << '\n';
+		}
+
+		if (!verifySpecial || !advanced || completed != expected)
+		{
+			return;
+		}
+
+		string status;
+		const auto* special =
+			CKoukuSaydonBrain::Find_AnimationOnlyPattern(*run.pCatalog, gate->strBingoSpecialPatternId, status);
+
+		// This authored Parent uses playChildrenSequentially=false. Publication flattens
+		// its children into ten stages sharing one clock; runtime ParentChildren is empty.
+		const array<unsigned, 10u>
+			expectedDurations{5400u, 867u, 2000u, 2167u, 1394u, 13000u, 200u, 1167u, 5100u, 1333u};
+		bool flattened = special && special->ParentChildren.empty() && special->bFixedTimelineClock &&
+						 special->Stages.size() == expectedDurations.size();
+		unsigned stageDurationMs = 0u;
+
+		if (flattened)
+		{
+			for (unsigned i = 0u; i < expectedDurations.size(); ++i)
+			{
+				stageDurationMs += special->Stages[i].iDurationMs;
+				flattened = flattened && special->Stages[i].iDurationMs == expectedDurations[i];
+			}
+		}
+
+		// An absent optional tail duration uses the stage sum in the published ABI.
+		flattened = flattened && (std::max)(stageDurationMs, special->iTimelineDurationMs) == 32628u;
+
+		flattened = flattened &&
+					std::count_if(
+						special->MechanicTriggers.begin(),
+						special->MechanicTriggers.end(),
+						&CKoukuRaidChecks::Detonates) == 1 &&
+					CKoukuRaidChecks::Has_MechanicTriggers(
+						special->MechanicTriggers.begin(),
+						special->MechanicTriggers.end()) &&
+					CKoukuRaidChecks::Has_MechanicTriggers2(
+						special->MechanicTriggers.begin(),
+						special->MechanicTriggers.end()) &&
+					CKoukuRaidChecks::Has_LogicWindows(special->LogicWindows.begin(), special->LogicWindows.end()) &&
+					CKoukuRaidChecks::Has_LogicWindows2(special->LogicWindows.begin(), special->LogicWindows.end());
+		tests.Require(
+			flattened,
+			"The explicit Bingo special publishes flattened preparation/Medusa/13s hold stages, detonation at 24828ms and a 32628ms line window");
+
+		if (!flattened)
+		{
+			return;
+		}
+
+		// Exercise rejected special admission while the next normal pattern is active.
+		// Only the request's expected revision is invalid; every live owner must survive.
+		advanced = CKoukuRaidChecks::Advance2(
+			room,
+			tick,
+			failedTick,
+			advanceFailure,
+			run,
+			completed,
+			raidEpoch,
+			boardOwner,
+			boardEpoch,
+			stableOwner,
+			previousRequest,
+			exactRequests,
+			gate,
+			false);
+		++tick;
+		tests.Require(
+			advanced && room.m_KoukuSaydonPatternTest.ePhase == CGameRoom::KOUKUSAYDON_PATTERN_TEST_PHASE::ACTIVE,
+			"The special preflight fixture retains an active normal Bingo entry");
+
+		if (!advanced)
+		{
+			return;
+		}
+
+		const auto liveBefore = room.m_WorldEntities;
+		const auto boardWhite = room.m_KoukuBingo.Board.Get_WhiteMask(),
+				   boardRed = room.m_KoukuBingo.Board.Get_RedMask();
+		const auto durationBefore = room.m_KoukuBingo.Duration;
+		const auto testEpochBefore = run.iTestEpoch, requestBefore = run.iTestRequestSequence;
+		const auto flowIndexBefore = run.State.iFlowEntryIndex;
+		const auto flowEntryBefore = run.State.strFlowEntryId;
+		const auto normalPatternBefore = room.m_KoukuSaydonPatternTest.Request.strPatternId;
+		const auto nextEpochBefore = room.m_iNextKoukuSaydonPatternTestEpoch;
+		const auto receiptBefore = room.m_KoukuSaydonPatternTestReceiptBySessionId.at(run.iOwnerSessionId);
+		const auto sourceBefore = run.State.iActionSourceRevision;
+		++run.State.iActionSourceRevision;
+
+		const bool rejected = !room.Start_KoukuBingoSpecialPattern(tick);
+		run.State.iActionSourceRevision = sourceBefore;
+
+		const bool livePreserved = room.m_WorldEntities.size() == liveBefore.size() &&
+								   CKoukuRaidChecks::Check_LiveBefore(room, liveBefore.begin(), liveBefore.end());
+		const auto& receiptAfter = room.m_KoukuSaydonPatternTestReceiptBySessionId.at(run.iOwnerSessionId);
+		const bool lifecyclePreserved =
+			receiptAfter.LastLifecycle.has_value() == receiptBefore.LastLifecycle.has_value() &&
+			(!receiptBefore.LastLifecycle ||
+			 (receiptAfter.LastLifecycle->iRoomTestEpoch == receiptBefore.LastLifecycle->iRoomTestEpoch &&
+			  receiptAfter.LastLifecycle->iPatternSequence == receiptBefore.LastLifecycle->iPatternSequence &&
+			  receiptAfter.LastLifecycle->eState == receiptBefore.LastLifecycle->eState));
+
+		tests.Require(
+			rejected && livePreserved && !run.bBingoSpecialRunning && run.bEntryRunning &&
+				run.State.ePhase == KOUKUSAYDON_RAID_PHASE::COMBAT && run.State.iRunEpoch == raidEpoch &&
+				run.iTestEpoch == testEpochBefore && run.iTestRequestSequence == requestBefore &&
+				run.State.iFlowEntryIndex == flowIndexBefore && run.State.strFlowEntryId == flowEntryBefore &&
+				room.m_KoukuSaydonPatternTest.Request.strPatternId == normalPatternBefore && lifecyclePreserved &&
+				room.m_iNextKoukuSaydonPatternTestEpoch == nextEpochBefore &&
+				receiptAfter.Request.iRequestSequence == receiptBefore.Request.iRequestSequence &&
+				receiptAfter.Result.eResult == receiptBefore.Result.eResult &&
+				room.m_KoukuBingo.Board.Get_WhiteMask() == boardWhite &&
+				room.m_KoukuBingo.Board.Get_RedMask() == boardRed && room.m_KoukuBingo.iBoardEpoch == boardEpoch &&
+				room.m_KoukuBingo.Duration.iOwnerId == durationBefore.iOwnerId &&
+				room.m_KoukuBingo.Duration.iNextBombTick == durationBefore.iNextBombTick &&
+				room.m_KoukuBingo.Duration.iMarkedBombCount == durationBefore.iMarkedBombCount,
+			"Rejected special preflight preserves every live actor, normal occurrence, receipt and encounter-owned board without consuming an epoch");
+		// Use the real 30s first mark / 20s repeat clock twice. Complete one
+		// row for the third bomb, then one different column for the sixth.
+		// Earlier blasts cannot reward incomplete crosses; used red lines stay on the board.
+		room.m_KoukuBingo.Board.Reset();
+
+		const uint32_t firstLines = Kouku_BingoLineMask(1);
+		const uint32_t nextLines = Kouku_BingoLineMask(KOUKU_BINGO_SIDE + 2);
+
+		for (auto& [id, player] : room.m_Players)
+		{
+			player.iInvulnerableEndTick = 0u;
+			player.fPositionX = Kouku_BingoCellCenterX(7);
+			player.fPositionZ = Kouku_BingoCellCenterZ(7);
+		}
+
+		room.m_KoukuBingo.Duration.iNextBombTick =
+			tick +
+			CKoukuSaydonLogicRuntime::Ticks_FromMs(KOUKU_BINGO_BOMB_INITIAL_DELAY_MS + KOUKU_BINGO_BOMB_INTERVAL_MS);
+
+		const auto firstMarkCount = room.m_KoukuBingo.Duration.iMarkedBombCount;
+		unsigned starts = 0u, resumes = 0u, interruptedIndex = 0u, lineRewards = 0u;
+		unsigned expectedBombTick = room.m_KoukuBingo.Duration.iNextBombTick;
+		bool exactBombClock = true, exactLineRewards = true, usedLinesRetained = false;
+		string interruptedEntry;
+		bool waitingForResume = false, specialValid = firstMarkCount == 0u;
+		string specialFailure = specialValid ? "" : "nonzero initial mark count";
+
+		vector<unsigned> observedStages;
+		unsigned specialStartTick = 0u, detonations = 0u;
+		const auto specialDeadline = tick + 6000u;
+
+		for (; tick < specialDeadline && resumes < 2u && advanced; ++tick)
+		{
+			const bool wasSpecial = run.bBingoSpecialRunning;
+			const auto beforeEntry = run.State.strFlowEntryId;
+			const auto beforeIndex = run.State.iFlowEntryIndex;
+			const auto previousMarks = room.m_KoukuBingo.Duration.iMarkedBombCount;
+			const auto unusedBefore = room.m_KoukuBingo.Board.Count_UnconsumedRowsAndColumns();
+			const auto redBefore = room.m_KoukuBingo.Board.Get_RedMask();
+			advanced = CKoukuRaidChecks::Advance2(
+				room,
+				tick,
+				failedTick,
+				advanceFailure,
+				run,
+				completed,
+				raidEpoch,
+				boardOwner,
+				boardEpoch,
+				stableOwner,
+				previousRequest,
+				exactRequests,
+				gate,
+				false);
+
+			const auto marks = room.m_KoukuBingo.Duration.iMarkedBombCount;
+
+			if (marks != previousMarks)
+			{
+				exactBombClock = exactBombClock && marks == previousMarks + 1u && tick == expectedBombTick;
+				expectedBombTick = tick + CKoukuSaydonLogicRuntime::Ticks_FromMs(KOUKU_BINGO_BOMB_INTERVAL_MS);
+			}
+
+			exactBombClock = exactBombClock && room.m_KoukuBingo.Duration.iNextBombTick == expectedBombTick;
+
+			const auto unusedAfter = room.m_KoukuBingo.Board.Count_UnconsumedRowsAndColumns();
+
+			if (unusedAfter < unusedBefore)
+			{
+				++lineRewards;
+
+				exactLineRewards = exactLineRewards && lineRewards <= 2u && unusedBefore == 1u && unusedAfter == 0u &&
+								   starts == lineRewards && marks == lineRewards * 3u &&
+								   redBefore == room.m_KoukuBingo.Board.Get_RedMask() &&
+								   room.m_KoukuBingo.Board.Count_CompletedRowsAndColumns() == lineRewards &&
+								   CKoukuRaidChecks::Check_Players4(tick, room.m_Players.begin(), room.m_Players.end());
+
+				if (lineRewards == 1u)
+				{
+					room.m_KoukuBingo.Board.Fill(firstLines);
+					usedLinesRetained = room.m_KoukuBingo.Board.Get_RedMask() == firstLines &&
+										room.m_KoukuBingo.Board.Count_CompletedRowsAndColumns() == 1u &&
+										room.m_KoukuBingo.Board.Count_UnconsumedRowsAndColumns() == 0u;
+				}
+			}
+
+			if (lineRewards == 1u && starts == 1u)
+			{
+				exactLineRewards = exactLineRewards && unusedAfter == 0u;
+			}
+
+			if (!wasSpecial && run.bBingoSpecialRunning)
+			{
+				++starts;
+				specialValid = specialValid && !waitingForResume &&
+							   room.m_KoukuBingo.Duration.iMarkedBombCount == starts * 3u &&
+							   run.State.iFlowEntryIndex == beforeIndex && run.State.strFlowEntryId == beforeEntry &&
+							   room.m_KoukuSaydonPatternTest.Request.strPatternId == special->strPatternId;
+				CKoukuRaidChecks::Note_SpecialFailure(
+					specialValid,
+					specialFailure,
+					failedTick,
+					tick,
+					"third-mark insertion changed the cursor or selected the wrong request");
+				interruptedIndex = beforeIndex;
+				interruptedEntry = beforeEntry;
+				exactLineRewards = exactLineRewards && lineRewards + 1u == starts &&
+								   room.m_KoukuBingo.Board.Count_UnconsumedRowsAndColumns() == 0u;
+				room.m_KoukuBingo.Board.Fill(starts == 1u ? firstLines : nextLines);
+				exactLineRewards =
+					exactLineRewards && room.m_KoukuBingo.Board.Count_UnconsumedRowsAndColumns() == 1u &&
+					room.m_KoukuBingo.Board.Get_RedMask() == (starts == 1u ? firstLines : firstLines | nextLines);
+				observedStages.clear();
+				specialStartTick = 0u;
+				detonations = 0u;
+			}
+			else if (wasSpecial && !run.bBingoSpecialRunning)
+			{
+				specialValid =
+					specialValid && specialStartTick && observedStages.size() == expectedDurations.size() &&
+					detonations == 1u && tick - specialStartTick == CKoukuSaydonLogicRuntime::Ticks_FromMs(32628u) &&
+					run.State.iFlowEntryIndex == interruptedIndex && run.State.strFlowEntryId == interruptedEntry;
+				CKoukuRaidChecks::Note_SpecialFailure(
+					specialValid,
+					specialFailure,
+					failedTick,
+					tick,
+					"special completion duration, stage count, detonation count or cursor mismatch");
+				waitingForResume = true;
+			}
+
+			if (run.bBingoSpecialRunning)
+			{
+				const auto* boss =
+					room.Find_KoukuSaydonArenaBoss("boss.koukusaydon.bingo.saydon", "BOSS_KOUKUSAYDON_BINGO_SAYDON");
+
+				if (boss && boss->strPatternId == special->strPatternId)
+				{
+					if (!specialStartTick)
+					{
+						specialStartTick = boss->iPatternStartTick;
+					}
+
+					const auto elapsed = tick - specialStartTick;
+					unsigned selected = 0u, startMs = 0u;
+
+					while (selected < expectedDurations.size() &&
+						   elapsed >= CKoukuSaydonLogicRuntime::Ticks_FromMs(startMs + expectedDurations[selected]))
+					{
+						startMs += expectedDurations[selected++];
+					}
+
+					specialValid =
+						specialValid && selected < expectedDurations.size() &&
+						boss->iPatternStartTick == specialStartTick && boss->iPatternStageIndex == selected &&
+						boss->iActionStartTick == specialStartTick + CKoukuSaydonLogicRuntime::Ticks_FromMs(startMs);
+					CKoukuRaidChecks::Note_SpecialFailure(
+						specialValid,
+						specialFailure,
+						failedTick,
+						tick,
+						"flattened stage index or action clock mismatch");
+
+					if (observedStages.empty() || observedStages.back() != selected)
+					{
+						specialValid = specialValid && selected == observedStages.size() &&
+									   elapsed == CKoukuSaydonLogicRuntime::Ticks_FromMs(startMs);
+						CKoukuRaidChecks::Note_SpecialFailure(
+							specialValid,
+							specialFailure,
+							failedTick,
+							tick,
+							"flattened stage boundary order or tick mismatch");
+						observedStages.push_back(selected);
+					}
+
+					const auto damage = CKoukuRaidChecks::Count_TickDamageEvents(
+						boss,
+						room.m_TickDamageEvents.begin(),
+						room.m_TickDamageEvents.end());
+					const bool explosionTick = elapsed == CKoukuSaydonLogicRuntime::Ticks_FromMs(24828u);
+					specialValid = specialValid && damage == (explosionTick ? 1 : 0);
+					CKoukuRaidChecks::Note_SpecialFailure(
+						specialValid,
+						specialFailure,
+						failedTick,
+						tick,
+						"detonation tick or thirteen-bar damage count mismatch");
+					detonations += static_cast<unsigned>(damage);
+				}
+			}
+
+			if (waitingForResume && !run.bBingoSpecialRunning && run.bEntryRunning)
+			{
+				specialValid =
+					specialValid && run.State.iFlowEntryIndex == interruptedIndex &&
+					run.State.strFlowEntryId == interruptedEntry &&
+					room.m_KoukuSaydonPatternTest.Request.strPatternId == gate->Entries[interruptedIndex].strTargetId;
+				CKoukuRaidChecks::Note_SpecialFailure(
+					specialValid,
+					specialFailure,
+					failedTick,
+					tick,
+					"normal flow did not resume its interrupted stable entry");
+				++resumes;
+				waitingForResume = false;
+			}
+		}
+
+		tests.Require(
+			exactLineRewards && lineRewards == 2u && usedLinesRetained &&
+				room.m_KoukuBingo.Board.Count_CompletedRowsAndColumns() == 2u &&
+				room.m_KoukuBingo.Board.Count_UnconsumedRowsAndColumns() == 0u,
+			"Two real special cycles consume one new row and one new column exactly once while retaining both red lines and granting exact thirty-second rewards");
+		tests.Require(
+			exactBombClock,
+			"Special insertion, line rewards and normal-entry replay preserve every thirty/twenty-second bomb deadline");
+		// 실제 빙고 표식마다 갱신하면서 세 번째 표식의 특수 동작을 본다.
+		// 특수 동작이 끝난 뒤 중단했던 일반 항목으로 돌아와야 목록을 처음부터 재생하지 않는다.
+		tests.Require(
+			advanced && specialValid && starts == 2u && resumes == 2u && stableOwner && exactRequests,
+			"Every third real Bingo mark executes the flattened special on exact stage/detonation clocks and resumes the interrupted stable entry without resetting the raid or board");
+
+		if (!advanced || !specialValid || starts != 2u || resumes != 2u || !stableOwner || !exactRequests)
+		{
+			std::cout << "[RAID BINGO SPECIAL] marks=" << room.m_KoukuBingo.Duration.iMarkedBombCount
+					  << " starts=" << starts << " resumes=" << resumes << " advanced=" << advanced
+					  << " valid=" << specialValid << " stableOwner=" << stableOwner
+					  << " exactRequests=" << exactRequests << " phase=" << unsigned(run.State.ePhase)
+					  << " tick=" << tick << " failedTick=" << failedTick << " specialStart=" << specialStartTick
+					  << " stages=" << observedStages.size() << " detonations=" << detonations
+					  << " rewards=" << lineRewards << " exactRewards=" << exactLineRewards
+					  << " exactBombClock=" << exactBombClock << " advanceCause=" << advanceFailure
+					  << " specialCause=" << specialFailure << " reason=" << run.State.strReason
+					  << " status=" << room.m_strStatus << '\n';
+		}
+	}
+
+	static auto Enter(auto& room, auto& transfers, auto& prompts, unsigned tick)
+	{
+		room->m_iServerTick = tick;
+
+		room->m_ServerTriggerSystem.Evaluate_Entries(*room, room->m_Players, tick, transfers, prompts);
+	}
+
+	static bool Preserved(
+		auto& room,
+		auto& previousGate,
+		auto& previousMask,
+		auto& previousMarioStage,
+		auto& previousNextId,
+		auto& previousEntities,
+		auto& previousPlayers)
+	{
+		if (room->m_GateProgress.iCurrentGate != previousGate || room->m_GateProgress.iClearedMask != previousMask ||
+			room->m_KoukuMario.Get_NextEntryStage() != previousMarioStage ||
+			room->m_iNextNetEntityId != previousNextId || room->m_WorldEntities.size() != previousEntities.size() ||
+			room->m_Players.size() != previousPlayers.size())
+		{
+			return false;
+		}
+
+		for (const auto& [id, old] : previousPlayers)
+		{
+			const auto found = room->m_Players.find(id);
+
+			if (found == room->m_Players.end())
+			{
+				return false;
+			}
+
+			const auto& player = found->second;
+
+			if (player.fPositionX != old.fPositionX || player.fPositionY != old.fPositionY ||
+				player.fPositionZ != old.fPositionZ || player.iCurrentHp != old.iCurrentHp ||
+				player.eAction != old.eAction)
+			{
+				return false;
+			}
+		}
+
+		for (size_t i = 0; i < previousEntities.size(); ++i)
+		{
+			const auto& old = previousEntities[i];
+			const auto& entity = room->m_WorldEntities[i];
+
+			if (entity.iNetEntityId != old.iNetEntityId || entity.strPlacementId != old.strPlacementId ||
+				entity.iCurrentHp != old.iCurrentHp || entity.eAction != old.eAction ||
+				entity.fPositionX != old.fPositionX || entity.fPositionY != old.fPositionY ||
+				entity.fPositionZ != old.fPositionZ)
+			{
+				return false;
+			}
+		}
+
+		return true;
+	}
+
+	static void Update3(
+		auto& boss,
+		auto& pattern,
+		auto& ledger,
+		auto& players,
+		auto& catalog,
+		auto& damage,
+		auto& output,
+		unsigned tick)
+	{
+		CKoukuSaydonLogicRuntime::Update(boss, pattern, ledger, players, catalog, nullptr, tick, damage, output);
+	}
+
+	static std::ptrdiff_t Count_Players4(auto first, auto last)
+	{
+		std::ptrdiff_t count = 0;
+
+		for (auto it = first; it != last; ++it)
+		{
+			const auto& row = *it;
+
+			if (row.second.bPatternBound)
+			{
+				++count;
+			}
+		}
+
+		return count;
+	}
+
+	static auto Bound2(auto& players)
+	{
+
+		return CKoukuRaidChecks::Count_Players4(players.begin(), players.end());
+	}
+
+	static bool Check_Players5(auto first, auto last)
+	{
+
+		for (auto it = first; it != last; ++it)
+		{
+			const auto& p = *it;
+
+			if (!(p.second.iCurrentHp > 0u))
+			{
+				return false;
+			}
+		}
+
+		return true;
+	}
+
+	static void Ending_Tick(auto& room, auto& sessions, auto& deliveries, auto& count)
+	{
+		room->Tick(1.f / 30.f);
+
+		for (size_t i = 0u; i < sessions.size(); ++i)
+		{
+			const auto& session = sessions[i];
+			auto& delivery = deliveries[i];
+
+			for (const auto& frame : session->m_OutboundFrames)
+			{
+				CPacketReader reader(span<const uint8_t>(frame.Bytes).subspan(PACKET_HEADER_BYTES));
+
+				if (frame.ePacketType == PACKET_TYPE::S2C_KOUKUSAYDON_RAID_STATE)
+				{
+					S2C_KOUKUSAYDON_RAID_STATE state;
+					const bool decoded = Read_Message(reader, state);
+					delivery.correctOrder &= decoded;
+
+					if (decoded && state.ePhase == KOUKUSAYDON_RAID_PHASE::CINEMATIC &&
+						state.strSequencePatternId == "KOUKUSAYDON_G1_PATTERN_9")
+					{
+						delivery.sawEnding = true;
+					}
+				}
+				else if (frame.ePacketType == PACKET_TYPE::S2C_GATE_PROGRESS_STATE)
+				{
+					S2C_GATE_PROGRESS_STATE state;
+					const bool decoded = Read_Message(reader, state);
+					delivery.correctOrder &= decoded;
+
+					if (decoded && (state.iClearedMask & 8u))
+					{
+						delivery.correctOrder &= delivery.sawEnding;
+						delivery.sawClear = true;
+						delivery.clearTick = room->m_iServerTick;
+					}
+				}
+				else if (frame.ePacketType == PACKET_TYPE::S2C_RAID_MVP_RESULT)
+				{
+					S2C_RAID_MVP_RESULT result;
+					++delivery.results;
+					delivery.correctOrder &= delivery.sawEnding && delivery.sawClear && Read_Message(reader, result) &&
+											 result.iGate == 4u && result.Participants.size() == count;
+					delivery.mvpTick = room->m_iServerTick;
+				}
+			}
+
+			session->m_OutboundFrames.clear();
+			session->m_iQueuedOutboundBytes = 0u;
+		}
+	}
+
+	static bool Check_Deliveries(auto first, auto last)
+	{
+
+		for (auto it = first; it != last; ++it)
+		{
+			const auto& delivery = *it;
+
+			if (!(delivery.results == 0u))
+			{
+				return false;
+			}
+		}
+
+		return true;
+	}
+
+	static auto No_Mvp(auto& deliveries)
+	{
+
+		return CKoukuRaidChecks::Check_Deliveries(deliveries.begin(), deliveries.end());
+	}
+
+	static void Verify_Ending(auto& room, auto& tests, auto& sessions, auto& count, auto& run, const bool standalone)
+	{
+		if (standalone)
+		{
+			room->Stop_KoukuRaid("Standalone final clear fixture");
+
+			for (auto& [id, player] : room->m_Players)
+			{
+				player.iCurrentHp = player.iMaximumHp;
+				player.eAction = PLAYER_ACTION_STATE::NONE;
+			}
+
+			C2S_SPAWN_WORLD_ENTITY spawn;
+			spawn.strPlacementId = "boss.koukusaydon.bingo.saydon";
+			room->Handle_SpawnWorldEntity(501u, spawn);
+
+			tests.Require(
+				!(room->m_GateProgress.iClearedMask & 8u) &&
+					(std::ranges::find(
+						 room->m_WorldEntities,
+						 spawn.strPlacementId,
+						 &SERVER_WORLD_ENTITY::strPlacementId) != room->m_WorldEntities.end()),
+				"Standalone F1 Bingo creates the authored boss and resets its previous gate clear before final-clear admission");
+		}
+
+		auto endingBoss = room->m_WorldEntities.begin();
+
+		for (; endingBoss != room->m_WorldEntities.end(); ++endingBoss)
+		{
+			const auto& row = *endingBoss;
+
+			if (row.strPlacementId == "boss.koukusaydon.bingo.saydon")
+			{
+				break;
+			}
+		}
+
+		tests.Require(
+			endingBoss != room->m_WorldEntities.end() && endingBoss->iMaximumHealthBars == 77u,
+			"The real published Bingo boss spawns with exactly seventy-seven health bars");
+
+		if (endingBoss == room->m_WorldEntities.end())
+		{
+			return;
+		}
+
+		for (const auto& session : sessions)
+		{
+			session->m_OutboundFrames.clear();
+			session->m_iQueuedOutboundBytes = 0u;
+		}
+
+		// CServerGameplayContractRunner::Run_KoukuRaidIntegration에서 쿠크 종료 통지가 클리어 통지보다 먼저 도착했는지 기록한다. 각 클라이언트의 수신 결과를 같은 기준으로 확인한다.
+		struct ENDING_DELIVERY
+		{
+			bool sawEnding = false, sawClear = false, correctOrder = true;
+			unsigned results = 0u, clearTick = 0u, mvpTick = 0u;
+		};
+
+		vector<ENDING_DELIVERY> deliveries(sessions.size());
+
+		// The sender drains between simulation ticks in production. Observe decoded
+		// deliveries at each tick instead of treating its queue as a packet history.
+
+		endingBoss->iCurrentHp = 0u;
+		endingBoss->eAction = SERVER_ENTITY_ACTION::DEAD;
+		CKoukuRaidChecks::Ending_Tick(room, sessions, deliveries, count);
+		tests.Require(
+			room->Is_Ready() && !(room->m_GateProgress.iClearedMask & 8u) && CKoukuRaidChecks::No_Mvp(deliveries),
+			"Actual Bingo death cannot publish a clear or MVP before its final cinematic");
+
+		if (standalone)
+		{
+			tests.Require(
+				run.State.ePhase == KOUKUSAYDON_RAID_PHASE::PREPARING && run.bClearedBossPreparation &&
+					run.State.strSequencePatternId == "KOUKUSAYDON_G1_PATTERN_9" && room->m_KoukuRaid.Is_InputBlocked(),
+				"Standalone Bingo death reuses pinned shared resource preparation for its original ending");
+
+			if (run.State.ePhase != KOUKUSAYDON_RAID_PHASE::PREPARING)
+			{
+				return;
+			}
+
+			auto endingReady = run.Request;
+			endingReady.eOperation = KOUKUSAYDON_RAID_OPERATION::READY;
+			endingReady.iExpectedRunEpoch = run.State.iRunEpoch;
+			++endingReady.iRequestSequence;
+
+			for (unsigned id = 1u; id <= count; ++id)
+			{
+				string reason;
+				tests.Require(
+					room->Apply_KoukuRaidReadiness(500u + id, endingReady, reason),
+					"Every standalone Bingo participant acknowledges the pinned final sequence resources");
+
+				if (id < count)
+				{
+					CKoukuRaidChecks::Ending_Tick(room, sessions, deliveries, count);
+					// 참가자 일부만 준비된 상태로 빙고 엔딩을 진행한다.
+					// 엔딩 완료와 MVP 발표는 전원이 필요한 경계를 넘은 뒤에만 가능하다.
+					tests.Require(
+						run.State.ePhase == KOUKUSAYDON_RAID_PHASE::PREPARING && CKoukuRaidChecks::No_Mvp(deliveries),
+						"Partial readiness cannot skip the standalone Bingo ending or publish MVP");
+				}
+			}
+
+			CKoukuRaidChecks::Ending_Tick(room, sessions, deliveries, count);
+		}
+
+		const auto* finalGate = run.pCatalog ? run.pCatalog->Find_KoukuRaidGate("BINGO") : nullptr;
+		tests.Require(
+			finalGate && run.State.ePhase == KOUKUSAYDON_RAID_PHASE::CINEMATIC && run.bClearCinematic &&
+				run.State.strSequencePatternId == "KOUKUSAYDON_G1_PATTERN_9" && room->m_KoukuRaid.Is_InputBlocked() &&
+				!run.bEntryRunning && !room->m_KoukuBingo.Duration.iOwnerId && CKoukuRaidChecks::No_Mvp(deliveries),
+			"The next safe fixed tick starts only the original Bingo ending and retires combat and board timers");
+
+		if (!finalGate || run.State.ePhase != KOUKUSAYDON_RAID_PHASE::CINEMATIC)
+		{
+			return;
+		}
+
+		const auto finalEnd = run.State.iEndTick;
+		tests.Require(
+			finalEnd == run.State.iStartTick + CKoukuSaydonLogicRuntime::Ticks_FromMs(finalGate->iClearDurationMs),
+			"Bingo final clear waits for the complete pinned Sequence and sound-tail duration");
+		room->m_iServerTick = finalEnd - 2u;
+		CKoukuRaidChecks::Ending_Tick(room, sessions, deliveries, count);
+		tests.Require(
+			run.State.ePhase == KOUKUSAYDON_RAID_PHASE::CINEMATIC && !(room->m_GateProgress.iClearedMask & 8u) &&
+				CKoukuRaidChecks::No_Mvp(deliveries),
+			"The penultimate ending tick still has no gate-clear or MVP publication");
+		CKoukuRaidChecks::Ending_Tick(room, sessions, deliveries, count);
+		tests.Require(
+			run.State.ePhase == KOUKUSAYDON_RAID_PHASE::WAIT_GATE && run.State.strSequencePatternId.empty() &&
+				(room->m_GateProgress.iClearedMask & 8u) && !run.bEntryRunning,
+			"The exact ending completion tick commits final gate clear without restarting Bingo combat");
+		CKoukuRaidChecks::Ending_Tick(room, sessions, deliveries, count);
+
+		for (const auto& delivery : deliveries)
+		{
+			tests.Require(
+				delivery.correctOrder && delivery.sawEnding && delivery.sawClear && delivery.results == 1u &&
+					delivery.clearTick == finalEnd && delivery.mvpTick == finalEnd,
+				"Each participant receives final Sequence then gate clear then exactly one roster MVP on the ending completion tick");
+		}
+	}
+
+	static void Propose(auto& proposalSequence, auto& room, GATE_PROGRESS_KIND kind)
+	{
+		C2S_GATE_PROGRESS_PROPOSE request;
+		request.iRequestSequence = proposalSequence++;
+		request.eWorldId = WORLD_ID::KOUKUSAYDON_ARENA;
+		request.eKind = kind;
+		room->Handle_GateProgressPropose(501u, request);
+	}
+
+	static void Respond(auto& proposalSequence, auto& room, unsigned id, bool accepted)
+	{
+		C2S_GATE_PROGRESS_RESPOND request;
+		request.iRequestSequence = proposalSequence++;
+		request.iProposalId = room->m_GateProgress.iProposalId;
+		request.bAccepted = accepted;
+		room->Handle_GateProgressRespond(500u + id, request);
+	}
+
+	static bool Check_Participants(auto& room, auto first, auto last)
+	{
+
+		for (auto it = first; it != last; ++it)
+		{
+			const auto& row = *it;
+
+			if (!(room->m_Players.contains(row.iPlayerId) &&
+				  row.iNetEntityId == room->m_Players.at(row.iPlayerId).iNetEntityId && !row.iDamage))
+			{
+				return false;
+			}
+		}
+
+		return true;
+	}
+
+	static void Manual(auto& wire, auto& sequence, auto& room, unsigned id = 1u)
+	{
+		auto request = wire;
+		request.iRequestSequence = sequence++;
+		room->Handle_GateProgressPropose(500u + id, request);
+	}
+
+	static void Begin_Countdown(auto& room)
+	{
+		auto& leader = room->m_Players.at(1u);
+		leader.fPositionY = 1.32f;
+		++room->m_iServerTick;
+		room->Expire_GateProgressVote();
+		leader.fPositionY = 25.6f;
+		++room->m_iServerTick;
+		room->Expire_GateProgressVote();
+		++room->m_iServerTick;
+		room->Expire_GateProgressVote();
+	}
+
+	static void Complete_Countdown(auto& room)
+	{
+		CKoukuRaidChecks::Begin_Countdown(room);
+		room->m_iServerTick += 300u;
+		room->Expire_GateProgressVote();
+	}
+
+	static void Preserved2(auto& tests, auto& room, auto& previousGate, auto& previousEntities, auto& previousPlayers)
+	{
+		tests.Require(
+			!room->m_GateProgress.iProposalId && room->m_GateProgress.iCurrentGate == previousGate &&
+				room->m_WorldEntities.size() == previousEntities.size(),
+			"Rejected entry preserves current gate and existing boss count");
+
+		for (size_t index = 0; index < previousEntities.size() && index < room->m_WorldEntities.size(); ++index)
+		{
+			// 입장 거절 전후의 보스 개체 ID·HP·위치를 함께 비교한다.
+			// 개체 수가 같아도 기존 보스를 새 보스로 바꿨다면 롤백이 아니다.
+			tests.Require(
+				room->m_WorldEntities[index].iNetEntityId == previousEntities[index].iNetEntityId &&
+					room->m_WorldEntities[index].iCurrentHp == previousEntities[index].iCurrentHp &&
+					room->m_WorldEntities[index].fPositionX == previousEntities[index].fPositionX,
+				"Rejected entry preserves the exact previous boss identity, HP and position");
+		}
+
+		for (const auto& [id, player] : room->m_Players)
+		{
+			const auto& old = previousPlayers.at(id);
+			tests.Require(
+				player.fPositionX == old.fPositionX && player.fPositionY == old.fPositionY &&
+					player.fPositionZ == old.fPositionZ,
+				"Rejected entry preserves participant and observer positions");
+		}
+	}
+};
+
+using CKoukuRaidChecks = CServerGameplayContractRunner::CKoukuRaidChecks;
+
+// 검사 호출 · main(Main.cpp)
+int CServerGameplayContractRunner::Run_KoukuDiceDamageContracts()
+{
+	int result = 1;
+
+	struct TEST_EXECUTE final
+	{
+		static void Run(void* opaque)
+		{
+			TESTS tests;
+
+			// 아래 피해 fixture는 매번 새 플레이어 상태에서 시작한다. 제품의 표본 생성기를 복제하지 않고
+			// 각 타격의 ±10% 범위, 대상별 event 수·HP 감소 합, 표본 serial을 독립적으로 확인한다.
+			// 면역·원거리 대상은 event와 표본이 모두 0이어야 하므로 범위 허용으로 잘못된 타격을 숨기지 않는다.
+
+			auto room = make_unique<CGameRoom>(WORLD_ID::KOUKUSAYDON_ARENA);
+			tests.Require(room->Is_Ready(), "Dice damage fixture loads authoritative gameplay");
+
+			if (!room->Is_Ready())
+			{
+				std::cout << "Dice room: " << room->Get_Status() << '\n';
+				*static_cast<int*>(opaque) = 1;
+				return;
+			}
+
+			auto& catalog = room->m_GameplayCatalog;
+			// Release retains disabled gate templates until admission; this focused fixture owns its actor.
+			room->m_WorldEntities.clear();
+			room->m_WorldEntities.reserve(2u);
+			room->m_WorldEntities.emplace_back();
+			auto& boss = room->m_WorldEntities.front();
+			boss.iNetEntityId = 700u;
+			boss.eKind = WORLD_BOOTSTRAP_KIND::BOSS;
+			boss.strEncounterId = "ENCOUNTER_KOUKUSAYDON_G1";
+			boss.strArchetypeId = "BOSS_KOUKUSAYDON_G1_SAYDON";
+			boss.iCurrentHp = 100u;
+			boss.eAction = SERVER_ENTITY_ACTION::IDLE;
+			boss.strPatternId = "dice.hit.contract";
+			boss.iPatternSequence = 700u;
+			boss.PinnedDefinitionRevision = catalog.Get_ActiveRevision();
+			boss.fPositionX = boss.fPositionY = boss.fPositionZ = 0.f;
+			boss.iPatternTargetEntityId = 101u;
+
+			for (const char* hitKind : {"CONTACT", "TIMED"})
+			{
+				for (unsigned symbol = 1u; symbol <= 4u; ++symbol)
+				{
+					for (const auto color : {MECHANIC_CARD_COLOR::RED, MECHANIC_CARD_COLOR::BLACK})
+					{
+						CKoukuRaidChecks::Seed_Players(room, boss, color);
+						room->m_CombatObjectRuntime.Reset();
+						room->m_CombatObjectRuntime.Discard_PendingLifecycle();
+						BOSS_PATTERN_MECHANIC_TRIGGER trigger{};
+						trigger.strTriggerId = "dice.card";
+						trigger.eKind = BOSS_PATTERN_MECHANIC_TRIGGER_KIND::PURSUIT_PROJECTILES;
+						trigger.iDurationMs = 1000u;
+						trigger.ProjectileVisualIds = {"test.card"};
+						trigger.ProjectileCardSymbols = {static_cast<MECHANIC_CARD_SYMBOL>(symbol)};
+						trigger.strContactVisualId = "test.card.burst";
+						trigger.fProjectileSpeedMps = 1.f;
+						trigger.fProjectileContactRadiusM = 1.f;
+						trigger.iProjectileLifetimeMs = 1000u;
+						trigger.iProjectileCountPerWave = 1u;
+						trigger.bProjectileHoming = true;
+						ATTACK_HIT_TEMPLATE hit{};
+						hit.strHitId = "card.contact";
+						hit.strTrigger = hitKind;
+						hit.strShape = "CIRCLE";
+						hit.strDamageKind = "MAX_HP_PERCENT";
+						hit.iDamagePercent = 90u;
+						hit.fRadiusM = 1.;
+						hit.iRepeatCount = 1u;
+
+						if (hit.strTrigger == "CONTACT")
+						{
+							hit.iEndMs = 1000u;
+						}
+						else
+						{
+							hit.iAtMs = 33u;
+						}
+
+						trigger.ProjectileHits = {hit};
+						BOSS_PATTERN_DEFINITION pattern{};
+						pattern.strPatternId = boss.strPatternId;
+						pattern.MechanicTriggers = {trigger};
+						KOUKUSAYDON_LOGIC_LEDGER ledger{};
+						CKoukuSaydonLogicRuntime::Build(pattern, boss, 100u, ledger);
+						room->Update_KoukuPlayerTargets(boss, pattern, ledger, catalog, 100u);
+
+						const auto& objects = room->m_CombatObjectRuntime.Get_LiveObjects();
+						tests.Require(
+							objects.size() == 1u &&
+								objects.front().eDamageImmuneCardSymbol == static_cast<MECHANIC_CARD_SYMBOL>(symbol),
+							"The actual pursuit spawn pins its explicit visual-slot symbol on the Server object");
+						vector<DAMAGE_EVENT> events;
+						room->m_CombatObjectRuntime
+							.Update(room->m_Players, room->m_WorldEntities, catalog, .034f, 101u, events);
+						bool correct = events.size() == 4u;
+
+						for (const auto& [id, p] : room->m_Players)
+						{
+							const auto expectedCount = (id == symbol || id == 5u) ? 0u : 1u;
+							correct = correct && CKoukuRaidChecks::Matches_IncomingDamage(
+													 p,
+													 p.iMaximumHp,
+													 p.iMaximumHp * 90u / 100u,
+													 expectedCount,
+													 events);
+						}
+
+						if (!correct)
+						{
+							std::cout << "Dice case " << hitKind << " symbol=" << symbol
+									  << " color=" << static_cast<unsigned>(color) << " objects=" << objects.size()
+									  << " events=" << events.size() << " room=" << room->Get_Status();
+
+							for (const auto& [id, player] : room->m_Players)
+							{
+								std::cout << " hp" << id << '=' << player.iCurrentHp;
+							}
+
+							std::cout << '\n';
+						}
+
+						tests.Require(
+							correct,
+							hit.strTrigger == "CONTACT"
+								? "Contact card preserves suit immunity and applies one sampled 90%-HP baseline hit with matching HP/event totals"
+								: "Timed card preserves suit immunity, excludes distant players and applies one sampled 90%-HP baseline hit");
+
+						const auto eventCount = events.size();
+						room->m_CombatObjectRuntime
+							.Update(room->m_Players, room->m_WorldEntities, catalog, .034f, 102u, events);
+						tests.Require(
+							events.size() == eventCount,
+							"A completed card contact does not deal a duplicate hit on the next tick");
+					}
+				}
+			}
+
+			for (unsigned symbol = 1u; symbol <= 4u; ++symbol)
+			{
+				for (const bool matching : {false, true})
+				{
+					for (unsigned ownership = 0u; ownership != 3u; ++ownership)
+					{
+						CKoukuRaidChecks::Seed_Players(room, boss, MECHANIC_CARD_COLOR::BLACK);
+						room->m_CombatObjectRuntime.Reset();
+						room->m_CombatObjectRuntime.Discard_PendingLifecycle();
+
+						for (auto& [id, player] : room->m_Players)
+						{
+							player.fPositionX = player.fPositionZ = 10000.f;
+						}
+
+						auto& interceptor = room->m_Players.at(2u);
+						interceptor.fPositionX = interceptor.fPositionZ = 0.f;
+
+						if (ownership == 1u)
+						{
+							++interceptor.iPatternBindOwnerNetEntityId;
+						}
+
+						if (ownership == 2u)
+						{
+							--interceptor.iPatternBindSequence;
+						}
+
+						interceptor.eMechanicCardSymbol =
+							matching ? static_cast<MECHANIC_CARD_SYMBOL>(symbol) : MECHANIC_CARD_SYMBOL::NONE;
+						BOSS_PATTERN_MECHANIC_TRIGGER trigger{};
+						trigger.strTriggerId = "dice.interceptor";
+						trigger.eKind = BOSS_PATTERN_MECHANIC_TRIGGER_KIND::PURSUIT_PROJECTILES;
+						trigger.iDurationMs = 1000u;
+						trigger.ProjectileVisualIds = {"test.card"};
+						trigger.ProjectileCardSymbols = {static_cast<MECHANIC_CARD_SYMBOL>(symbol)};
+						trigger.strContactVisualId = "test.card.burst";
+						trigger.fProjectileSpeedMps = 1.f;
+						trigger.fProjectileContactRadiusM = 1.f;
+						trigger.iProjectileLifetimeMs = 1000u;
+						trigger.iProjectileCountPerWave = 1u;
+						trigger.bProjectileHoming = true;
+						ATTACK_HIT_TEMPLATE hit{};
+						hit.strHitId = "card.intercept";
+						hit.strTrigger = "CONTACT";
+						hit.strShape = "CIRCLE";
+						hit.strDamageKind = "MAX_HP_PERCENT";
+						hit.iDamagePercent = 90u;
+						hit.fRadiusM = 1.;
+						hit.iRepeatCount = 1u;
+						hit.iEndMs = 1000u;
+						trigger.ProjectileHits = {hit};
+						BOSS_PATTERN_DEFINITION pattern{};
+						pattern.strPatternId = boss.strPatternId;
+						pattern.MechanicTriggers = {trigger};
+						KOUKUSAYDON_LOGIC_LEDGER ledger{};
+						CKoukuSaydonLogicRuntime::Build(pattern, boss, 150u, ledger);
+						room->Update_KoukuPlayerTargets(boss, pattern, ledger, catalog, 150u);
+
+						const auto& live = room->m_CombatObjectRuntime.Get_LiveObjects();
+						tests.Require(
+							live.size() == 1u && live.front().iLockedTargetNetEntityId == 101u,
+							"Dice card keeps its designated steering target when a bound bystander intercepts");
+						vector<DAMAGE_EVENT> damage;
+						room->m_CombatObjectRuntime
+							.Update(room->m_Players, room->m_WorldEntities, catalog, .034f, 151u, damage);
+						vector<S2C_COMBAT_OBJECT_SPAWNED> spawned;
+						vector<S2C_COMBAT_OBJECT_PRESENTATION_EVENT> pulses;
+						vector<S2C_COMBAT_OBJECT_DESPAWNED> retired;
+						room->m_CombatObjectRuntime.Drain_Lifecycle(spawned, pulses, retired);
+
+						CKoukuRaidChecks::Remove_Pulses(trigger, pulses);
+						tests.Require(
+							CKoukuRaidChecks::Matches_IncomingDamage(
+								interceptor,
+								2000u,
+								1800u,
+								matching ? 0u : 1u,
+								damage) &&
+								CKoukuRaidChecks::Matches_IncomingDamage(
+									room->m_Players.at(1u),
+									1000u,
+									900u,
+									0u,
+									damage) &&
+								damage.size() == (matching ? 0u : 1u) && pulses.size() == 1u && retired.size() == 1u &&
+								live.empty(),
+							"Every suit card retires on interception with exact suit immunity, one sampled wrong-suit hit and one burst");
+						tests.Require(
+							interceptor.bPatternBound == (!matching || ownership != 0u),
+							"Matching interception releases only its occurrence-owned bind and preserves other suits, foreign owners and other pattern sequences");
+					}
+				}
+			}
+
+			// An ordinary pursuit with no card symbols remains an ordinary authored attack.
+			CKoukuRaidChecks::Seed_Players(room, boss, MECHANIC_CARD_COLOR::RED);
+			room->m_CombatObjectRuntime.Reset();
+			BOSS_COMBAT_OBJECT_DEFINITION generic{};
+			generic.strEncounterId = boss.strEncounterId;
+			generic.strOwnerPatternId = boss.strPatternId;
+			generic.strOwnerStageActionId = "generic.card";
+			generic.strCombatObjectArchetypeId = "combatobject.kouku.pursuit";
+			generic.strClientVisualId = "test.generic";
+			generic.iLifeMs = 1000u;
+			ATTACK_HIT_TEMPLATE ordinary{};
+			ordinary.strHitId = "ordinary";
+			ordinary.strTrigger = "CONTACT";
+			ordinary.strShape = "CIRCLE";
+			ordinary.strDamageKind = "MAX_HP_PERCENT";
+			ordinary.iDamagePercent = 50u;
+			ordinary.fRadiusM = 1.;
+			ordinary.iEndMs = 1000u;
+			ordinary.iRepeatCount = 1u;
+			generic.AttackTemplates = {ordinary};
+
+			auto transaction = room->m_CombatObjectRuntime.Begin_Transaction();
+			string status;
+			const bool staged =
+				room->m_CombatObjectRuntime
+					.Stage_BossCombatObject(transaction, boss, nullptr, generic, nullptr, catalog, 1u, 200u, status);
+
+			tests.Require(
+				staged && room->m_CombatObjectRuntime.Commit(std::move(transaction)),
+				"Generic pursuit stages without optional symbol data");
+			vector<DAMAGE_EVENT> events;
+			room->m_CombatObjectRuntime.Update(room->m_Players, room->m_WorldEntities, catalog, .034f, 201u, events);
+			bool genericDamageCorrect = events.size() == 5u;
+
+			for (const auto& [id, player] : room->m_Players)
+			{
+				genericDamageCorrect = genericDamageCorrect && CKoukuRaidChecks::Matches_IncomingDamage(
+																   player,
+																   player.iMaximumHp,
+																   player.iMaximumHp / 2u,
+																   id == 5u ? 0u : 1u,
+																   events);
+			}
+
+			tests.Require(
+				genericDamageCorrect,
+				"Absent cardSymbols applies one sampled ordinary hit to each nearby player regardless of card assignment");
+
+			// Complete Play keeps the real raid owner across P79 -> P78. Exercise
+			// two connected humans both with and without a sessionless guide.
+			for (const bool withGuide : {false, true})
+			{
+				auto flowRoom = make_unique<CGameRoom>(WORLD_ID::KOUKUSAYDON_ARENA);
+				tests.Require(flowRoom->Is_Ready(), "Complete Play dice fixture admits the installed world");
+
+				if (!flowRoom->Is_Ready())
+				{
+					continue;
+				}
+
+				vector<shared_ptr<CClientSession>> sessions;
+
+				for (PLAYER_ID id = 1u; id <= (withGuide ? 3u : 2u); ++id)
+				{
+					auto& player = flowRoom->m_Players[id];
+					player.iPlayerId = id;
+					player.iNetEntityId = 100u + id;
+					player.iCurrentHp = player.iMaximumHp = 100000000u;
+					player.isCombatReady = true;
+					player.fMoveSpeed = 5.f;
+					player.eCharacterClass = CHARACTER_CLASS_ID::LANCE_MASTER;
+					player.fPositionX = 10.f + id;
+					player.fPositionY = .45f;
+					player.fPositionZ = -60.f;
+
+					if (id == 3u)
+					{
+						player.eControlKind = PLAYER_CONTROL_KIND::GUIDE_AI;
+						continue;
+					}
+
+					player.iSessionId = 500u + id;
+					flowRoom->m_PlayerIdBySessionId[player.iSessionId] = id;
+
+					auto connection = std::make_shared<CClientSession>(
+						player.iSessionId,
+						INVALID_SOCKET,
+						CClientSession::FRAME_HANDLER{},
+						CClientSession::CLOSED_HANDLER{});
+
+					connection->m_isSendRunning.store(true);
+					flowRoom->m_Sessions.emplace(player.iSessionId, connection);
+					sessions.push_back(connection);
+				}
+
+				C2S_DEBUG_KOUKUSAYDON_RAID_REQUEST request;
+				request.iRequestSequence = 1u;
+				request.eWorldId = WORLD_ID::KOUKUSAYDON_ARENA;
+				request.strStartGateId = "GATE1";
+				request.ExpectedGameplayRevision = flowRoom->m_GameplayCatalog.Get_ActiveRevision();
+				request.iActionSourceRevision =
+					CKoukuSaydonBrain::Resolve_ProductSourceRevision(flowRoom->m_GameplayCatalog.Active());
+
+				const auto* gate = flowRoom->m_GameplayCatalog.Active().Find_KoukuRaidGate("GATE1");
+
+				if (!gate)
+				{
+					tests.Require(false, "Complete Play fixture resolves Gate 1");
+					continue;
+				}
+
+				request.iSequenceSourceRevision = gate->iSequenceRevision;
+				flowRoom->m_iServerTick = 10u;
+				string reason;
+				tests.Require(
+					flowRoom->Begin_KoukuRaidPreparation(501u, request, reason),
+					"Complete Play uses real pinned preparation rather than a standalone pattern ledger");
+				auto& run = flowRoom->m_KoukuRaid.Get_Run();
+
+				if (run.State.ePhase != KOUKUSAYDON_RAID_PHASE::PREPARING)
+				{
+					continue;
+				}
+
+				auto ready = request;
+				ready.eOperation = KOUKUSAYDON_RAID_OPERATION::READY;
+				ready.iRequestSequence = 2u;
+				ready.iExpectedRunEpoch = run.State.iRunEpoch;
+
+				for (const auto session : {501u, 502u})
+				{
+					tests.Require(
+						flowRoom->Apply_KoukuRaidReadiness(session, ready, reason),
+						"Both human clients acknowledge Complete Play");
+				}
+
+				flowRoom->m_iServerTick = 12u;
+				flowRoom->Update_KoukuRaid(12u);
+				tests.Require(
+					run.PlayerIds == vector<PLAYER_ID>{1u, 2u} && run.State.ePhase == KOUKUSAYDON_RAID_PHASE::CINEMATIC,
+					"A guide does not join the human roster or delay the Complete Play cinematic");
+
+				if (run.State.ePhase != KOUKUSAYDON_RAID_PHASE::CINEMATIC)
+				{
+					continue;
+				}
+
+				flowRoom->m_iServerTick = run.State.iEndTick;
+				flowRoom->Update_KoukuRaid(flowRoom->m_iServerTick);
+
+				auto previous = gate->Entries.begin();
+
+				for (; previous != gate->Entries.end(); ++previous)
+				{
+					const auto& entry = *previous;
+
+					if (entry.strTargetId == "KOUKUSAYDON_G1_PATTERN_79")
+					{
+						break;
+					}
+				}
+
+				tests.Require(
+					run.State.ePhase == KOUKUSAYDON_RAID_PHASE::COMBAT && previous != gate->Entries.end() &&
+						std::next(previous) != gate->Entries.end() &&
+						std::next(previous)->strTargetId == "KOUKUSAYDON_G1_PATTERN_78",
+					"The installed Complete Play flow transitions from P79 to the dice pattern");
+
+				if (run.State.ePhase != KOUKUSAYDON_RAID_PHASE::COMBAT || previous == gate->Entries.end())
+				{
+					continue;
+				}
+
+				// Skip earlier independent entries, then run all actual ticks of the
+				// predecessor, transition, dice opening and replicated bind state.
+				run.State.iFlowEntryIndex = static_cast<uint32_t>(previous - gate->Entries.begin());
+				flowRoom->m_iServerTick = run.iNextEntryTick - 1u;
+				bool sawPrevious = false, inspected = false;
+
+				for (unsigned step = 0u; step < 2000u && !inspected; ++step)
+				{
+					flowRoom->Tick(1.f / 30.f);
+					auto* liveBoss =
+						flowRoom->Find_KoukuSaydonArenaBoss("boss.koukusaydon.g1.saydon", "BOSS_KOUKUSAYDON_G1_SAYDON");
+
+					if (!liveBoss || !flowRoom->m_KoukuRaid.Is_Running())
+					{
+						break;
+					}
+
+					sawPrevious |= liveBoss->strPatternId == "KOUKUSAYDON_G1_PATTERN_79";
+
+					if (liveBoss->strPatternId != "KOUKUSAYDON_G1_PATTERN_78")
+					{
+						continue;
+					}
+
+					const auto* member =
+						flowRoom->Find_KoukuTestMember(liveBoss->iNetEntityId, liveBoss->iPatternSequence);
+
+					if (!member || CKoukuRaidChecks::Has_Windows(
+									   member->LogicLedger.Windows.begin(),
+									   member->LogicLedger.Windows.end()))
+					{
+						continue;
+					}
+
+					inspected = true;
+					unsigned bound = 0u, moving = 0u;
+					map<PLAYER_ID, array<float, 2u>> beforeMove;
+
+					for (const auto id : {1u, 2u})
+					{
+						auto& player = flowRoom->m_Players.at(id);
+						bound += player.bPatternBound ? 1u : 0u;
+						beforeMove.emplace(id, array{player.fPositionX, player.fPositionZ});
+						C2S_MOVE move;
+						move.iClientSequence = 1u;
+						move.fGoalX = player.fPositionX + 1.f;
+						move.fGoalZ = player.fPositionZ;
+						flowRoom->Handle_Move(500u + id, move);
+						moving += player.hasMoveGoal ? 1u : 0u;
+						std::cout << "[DiceCompletePlay] guide=" << withGuide << " player=" << id
+								  << " bound=" << player.bPatternBound << " ready=" << player.isCombatReady
+								  << " action=" << static_cast<unsigned>(player.eAction)
+								  << " move=" << player.hasMoveGoal << " free=" << liveBoss->iPatternTargetEntityId
+								  << '\n';
+					}
+
+					tests.Require(
+						sawPrevious && run.State.ePhase == KOUKUSAYDON_RAID_PHASE::COMBAT &&
+							!flowRoom->m_KoukuRaid.Is_InputBlocked() && bound == 1u && moving == 1u &&
+							(liveBoss->iPatternTargetEntityId == 101u || liveBoss->iPatternTargetEntityId == 102u) &&
+							(!withGuide || !flowRoom->m_Players.at(3u).bPatternBound),
+						"Complete Play P79-to-P78 admits one free human mover and one bound human, never the guide");
+
+					for (unsigned step = 0u; step < 4u; ++step)
+					{
+						flowRoom->Tick(1.f / 30.f);
+					}
+
+					unsigned advanced = 0u;
+					bool captiveStayed = true;
+
+					for (const auto id : {1u, 2u})
+					{
+						const auto& player = flowRoom->m_Players.at(id);
+						const auto& before = beforeMove.at(id);
+						const bool changed =
+							std::hypot(player.fPositionX - before[0], player.fPositionZ - before[1]) > .01f;
+
+						advanced += changed ? 1u : 0u;
+						captiveStayed = captiveStayed && (!player.bPatternBound || !changed);
+					}
+
+					tests.Require(
+						advanced == 1u && captiveStayed,
+						"Real Complete Play navigation and world collision advance only the free human across four ticks");
+					flowRoom->Broadcast_WorldSnapshot();
+
+					for (const auto& connection : sessions)
+					{
+						const auto frame = std::ranges::find(
+							connection->m_OutboundFrames.rbegin(),
+							connection->m_OutboundFrames.rend(),
+							PACKET_TYPE::S2C_WORLD_SNAPSHOT,
+							&CClientSession::OUTBOUND_FRAME::ePacketType);
+						S2C_WORLD_SNAPSHOT decoded;
+						bool parsed = frame != connection->m_OutboundFrames.rend();
+
+						if (parsed)
+						{
+							CPacketReader reader{span<const uint8_t>(
+								frame->Bytes.data() + PACKET_HEADER_BYTES,
+								frame->Bytes.size() - PACKET_HEADER_BYTES)};
+
+							parsed = Read_Message(reader, decoded);
+						}
+
+						std::cout << "[DiceCompletePlayWire] parsed=" << parsed
+								  << " snapshot=" << (frame != connection->m_OutboundFrames.rend())
+								  << " frames=" << connection->m_OutboundFrames.size()
+								  << " tick=" << decoded.iServerTick << " expected=" << flowRoom->m_iServerTick
+								  << " players=" << decoded.Players.size() << " entities=" << decoded.Entities.size()
+								  << '\n';
+
+						for (const auto& player : decoded.Players)
+						{
+							std::cout << "[DiceWirePlayer] id=" << player.iNetEntityId
+									  << " bound=" << player.isPatternBound
+									  << " kind=" << static_cast<unsigned>(player.eControlKind) << '\n';
+						}
+
+						for (const auto& entity : decoded.Entities)
+						{
+							if (entity.hasBossCombatState)
+							{
+								std::cout << "[DiceWireBoss] id=" << entity.iNetEntityId
+										  << " pattern=" << entity.strPatternId << '\n';
+							}
+						}
+
+						tests.Require(
+							parsed && decoded.iServerTick == flowRoom->m_iServerTick &&
+								CKoukuRaidChecks::Count_Players(decoded.Players.begin(), decoded.Players.end()) == 1 &&
+								CKoukuRaidChecks::Has_Entities(decoded.Entities.begin(), decoded.Entities.end()),
+							"Both Client snapshots carry exactly one human bind and the live dice pattern for floor-effect admission");
+					}
+				}
+
+				tests.Require(inspected, "Real Complete Play ticks reach the authored dice bind window");
+
+				if (!inspected)
+				{
+					std::cout << "[DiceCompletePlay] status=" << flowRoom->Get_Status()
+							  << " phase=" << static_cast<unsigned>(run.State.ePhase) << '\n';
+				}
+
+				for (const auto& connection : sessions)
+				{
+					connection->Request_Close();
+				}
+			}
+
+			// Use the installed P78 definition, its authored clock, actual player update and pursuit spawn.
+			const auto* installed = catalog.Find_BossPatterns(boss.strEncounterId);
+			const BOSS_PATTERN_DEFINITION* dice = nullptr;
+
+			if (installed)
+			{
+				for (const auto& candidate : *installed)
+				{
+					if (candidate.strPatternId == "KOUKUSAYDON_G1_PATTERN_78")
+					{
+						dice = &candidate;
+					}
+				}
+			}
+
+			const BOSS_PATTERN_LOGIC_WINDOW* binding = nullptr;
+
+			if (dice)
+			{
+				for (const auto& window : dice->LogicWindows)
+				{
+					if (window.eKind == BOSS_PATTERN_LOGIC_KIND::CARD_DICE_BIND)
+					{
+						binding = &window;
+					}
+				}
+			}
+
+			const auto* spawn = room->Find_AvailablePlayerSpawn();
+			tests.Require(
+				dice && binding && spawn,
+				"Published P78 exposes its typed Dice binding and a real navigation spawn");
+
+			if (dice && binding && spawn)
+			{
+				boss.strPatternId = dice->strPatternId;
+
+				const auto start = 100u + CKoukuSaydonLogicRuntime::Ticks_FromMs(binding->iStartMs);
+				const auto end = start + CKoukuSaydonLogicRuntime::Ticks_FromMs(binding->iDurationMs);
+
+				for (unsigned count = 1u; count <= 4u; ++count)
+				{
+					boss.iPatternSequence = 800u + count;
+					CKoukuRaidChecks::Seed_Roster(room, spawn, boss, dice, count);
+					auto& ledger = room->m_KoukuSaydonPatternTest.Members.back().LogicLedger;
+					KOUKUSAYDON_LOGIC_OUTPUT output;
+					vector<DAMAGE_EVENT> damage;
+
+					CKoukuRaidChecks::Update(boss, dice, ledger, room, catalog, damage, output, start - 1u);
+					tests.Require(
+						CKoukuRaidChecks::Bound_Count(room) == 0,
+						"Installed Dice does not bind before the exact authored start tick");
+					CKoukuRaidChecks::Update(boss, dice, ledger, room, catalog, damage, output, start);
+
+					const auto freeId = boss.iPatternTargetEntityId;
+
+					auto free = CKoukuRaidChecks::Find_Players(freeId, room->m_Players.begin(), room->m_Players.end());
+					tests.Require(
+						CKoukuRaidChecks::Bound_Count(room) == count - 1u && free != room->m_Players.end() &&
+							!free->second.bPatternBound,
+						"Installed P78 selects one free participant and binds N minus one for solo through four players");
+					room->m_iServerTick = start;
+					room->Update_Players(1.f / 30.f);
+					room->m_iServerTick = start + 1u;
+					room->Update_Players(1.f / 30.f);
+					unsigned moving = 0u;
+
+					for (auto& [id, player] : room->m_Players)
+					{
+						C2S_MOVE move{};
+						move.iClientSequence = 1u;
+						move.fGoalX = spawn->fPositionX + 1.f;
+						move.fGoalZ = spawn->fPositionZ;
+						room->Handle_Move(500u + id, move);
+						moving += player.hasMoveGoal ? 1u : 0u;
+					}
+
+					tests.Require(
+						CKoukuRaidChecks::Bound_Count(room) == count - 1u && moving == 1u &&
+							CKoukuRaidChecks::Check_Players(room->m_Players.begin(), room->m_Players.end()),
+						"Two real player ticks and C2S_MOVE admit exactly the one free mover and retain every captive's damage eligibility");
+
+					auto pursuit = dice->MechanicTriggers.begin();
+
+					for (; pursuit != dice->MechanicTriggers.end(); ++pursuit)
+					{
+						const auto& trigger = *pursuit;
+
+						if (trigger.eKind == BOSS_PATTERN_MECHANIC_TRIGGER_KIND::PURSUIT_PROJECTILES &&
+							!trigger.ProjectileCardSymbols.empty())
+						{
+							break;
+						}
+					}
+
+					tests.Require(
+						pursuit != dice->MechanicTriggers.end(),
+						"Published Dice has its authored suit pursuit");
+
+					if (pursuit == dice->MechanicTriggers.end() || free == room->m_Players.end())
+					{
+						continue;
+					}
+
+					const auto pursuitTick = 100u + CKoukuSaydonLogicRuntime::Ticks_FromMs(pursuit->iStartMs);
+					CKoukuRaidChecks::Update(boss, dice, ledger, room, catalog, damage, output, pursuitTick);
+					room->Update_KoukuPlayerTargets(boss, *dice, ledger, catalog, pursuitTick);
+
+					const auto& cards = room->m_CombatObjectRuntime.Get_LiveObjects();
+					tests.Require(
+						cards.size() == 1u && cards.front().iLockedTargetNetEntityId == freeId,
+						"Actual published Dice pursuit steers toward the same sole free participant");
+
+					if (cards.empty())
+					{
+						continue;
+					}
+
+					auto victim = count == 1u
+									  ? free
+									  : CKoukuRaidChecks::Find_Players2(room->m_Players.begin(), room->m_Players.end());
+
+					for (auto& [id, player] : room->m_Players)
+					{
+						player.fPositionX = 10000.f;
+						player.fPositionZ = 10000.f;
+					}
+
+					victim->second.fPositionX = cards.front().LiveState.CurrentPose.fPositionX;
+					victim->second.fPositionZ = cards.front().LiveState.CurrentPose.fPositionZ;
+					victim->second.eMechanicCardSymbol = cards.front().eDamageImmuneCardSymbol;
+
+					const auto hp = victim->second.iCurrentHp;
+					room->m_CombatObjectRuntime
+						.Update(room->m_Players, room->m_WorldEntities, catalog, .034f, pursuitTick + 1u, damage);
+					tests.Require(
+						victim->second.iCurrentHp == hp && !victim->second.bPatternBound && damage.empty() &&
+							cards.empty(),
+						"Actual P78 card is intercepted without damage and releases a matching captive through the production contact path");
+					CKoukuRaidChecks::Update(boss, dice, ledger, room, catalog, damage, output, pursuitTick + 2u);
+					tests.Require(
+						CKoukuRaidChecks::Bound_Count(room) == (count > 1u ? count - 2u : 0u) &&
+							boss.iPatternTargetEntityId == freeId,
+						"A rescued captive stays released and does not replace the original card steering target");
+					CKoukuRaidChecks::Update(boss, dice, ledger, room, catalog, damage, output, end);
+					tests.Require(
+						CKoukuRaidChecks::Bound_Count(room) == 0u,
+						"The exact published end tick clears all remaining owned Dice binds");
+				}
+
+				boss.iPatternSequence = 900u;
+				CKoukuRaidChecks::Seed_Roster(room, spawn, boss, dice, 4u);
+				SERVER_WORLD_ENTITY foreignOwner = boss;
+				foreignOwner.iNetEntityId = 999u;
+				foreignOwner.iPatternSequence = 77u;
+				room->m_WorldEntities.push_back(foreignOwner);
+
+				for (auto& [id, player] : room->m_Players)
+				{
+					player.bPatternBound = true;
+					player.iPatternBindOwnerNetEntityId = 999u;
+					player.iPatternBindSequence = 77u;
+					player.iPatternBindEndTick = end + 100u;
+					player.bPatternBindRestoreCombatReady = true;
+					player.fPatternBindRestoreX = player.fPositionX;
+					player.fPatternBindRestoreY = player.fPositionY;
+					player.fPatternBindRestoreZ = player.fPositionZ;
+				}
+
+				auto& ledger = room->m_KoukuSaydonPatternTest.Members.back().LogicLedger;
+				KOUKUSAYDON_LOGIC_OUTPUT output;
+				vector<DAMAGE_EVENT> damage;
+				CKoukuSaydonLogicRuntime::Update(
+					boss,
+					*dice,
+					ledger,
+					room->m_Players,
+					catalog,
+					nullptr,
+					start,
+					damage,
+					output);
+				room->m_iServerTick = start;
+				room->Update_Players(1.f / 30.f);
+
+				const bool noSelectedFree =
+					CKoukuRaidChecks::Has_Windows2(ledger.Windows.begin(), ledger.Windows.end());
+
+				tests.Require(
+					CKoukuRaidChecks::Bound_Count(room) == 4u && noSelectedFree &&
+						CKoukuRaidChecks::Check_Players2(room->m_Players.begin(), room->m_Players.end()),
+					"Four pre-existing live foreign binds remain foreign: Dice has zero eligible players and creates no binding or free target");
+				room->m_WorldEntities.back().iPatternSequence = 78u;
+				room->m_iServerTick = start + 1u;
+				room->Update_Players(1.f / 30.f);
+				tests.Require(
+					CKoukuRaidChecks::Bound_Count(room) == 0u,
+					"The next player tick retires all four stale foreign occurrences instead of retaining an accidental Dice lock");
+				room->m_WorldEntities.pop_back();
+				room->m_KoukuSaydonPatternTest.Members.clear();
+			}
+
+			// 고정 피해의 기준량은 최대 HP와 독립적이며, 일반 피격의 ±10% 표본·접촉 시계·안전 지대는 공유한다.
+			BOSS_PATTERN_LOGIC_RESULT fixed{};
+			fixed.eKind = BOSS_PATTERN_LOGIC_RESULT_KIND::FIXED_DAMAGE;
+			fixed.iDamageAmount = 500u;
+			BOSS_PATTERN_LOGIC_WINDOW contact{};
+			contact.strWindowId = "fixed.tick";
+			contact.eKind = BOSS_PATTERN_LOGIC_KIND::ENTER_AREA;
+			contact.iDurationMs = 1000u;
+			contact.iRepeatIntervalMs = 500u;
+			contact.OnSuccess = {fixed};
+			BOSS_LOGIC_REGION circle{};
+			circle.strRegionId = "fixed.region";
+			circle.bCircle = true;
+			circle.fRadiusM = 5.f;
+			circle.eAnchor = BOSS_LOGIC_REGION_ANCHOR::WORLD;
+			contact.CardRegions = {circle};
+			BOSS_PATTERN_DEFINITION fixedPattern{};
+			fixedPattern.strPatternId = boss.strPatternId;
+			fixedPattern.LogicWindows = {contact};
+			CKoukuRaidChecks::Seed_Players(room, boss, MECHANIC_CARD_COLOR::RED);
+			room->m_Players.erase(1u);
+			room->m_Players.erase(2u);
+			KOUKUSAYDON_LOGIC_LEDGER fixedLedger{};
+			KOUKUSAYDON_LOGIC_OUTPUT output{};
+			events.clear();
+			CKoukuSaydonLogicRuntime::Build(fixedPattern, boss, 300u, fixedLedger);
+			bool fixedClockCorrect = true;
+
+			for (unsigned tick : {300u, 300u, 314u, 315u, 330u})
+			{
+				CKoukuSaydonLogicRuntime::Update(
+					boss,
+					fixedPattern,
+					fixedLedger,
+					room->m_Players,
+					catalog,
+					nullptr,
+					tick,
+					events,
+					output);
+
+				const auto expectedCount = tick < 315u ? 1u : 2u;
+				fixedClockCorrect = fixedClockCorrect && events.size() == expectedCount * 3u;
+
+				for (const PLAYER_ID id : {3u, 4u, 6u})
+				{
+					fixedClockCorrect = fixedClockCorrect && CKoukuRaidChecks::Matches_IncomingDamage(
+																 room->m_Players.at(id),
+																 1000u * id,
+																 500u,
+																 expectedCount,
+																 events);
+				}
+
+				fixedClockCorrect =
+					fixedClockCorrect &&
+					CKoukuRaidChecks::Matches_IncomingDamage(room->m_Players.at(5u), 5000u, 500u, 0u, events);
+			}
+
+			tests.Require(
+				fixedClockCorrect,
+				"Fixed fire uses a 500 baseline with per-hit variation only at entry and 500 ms, never duplicate or end ticks");
+
+			auto zone = contact;
+			zone.strWindowId = "fixed.safe";
+			zone.eKind = BOSS_PATTERN_LOGIC_KIND::INVULNERABILITY_ZONE;
+			zone.iRepeatIntervalMs = 0u;
+			zone.OnSuccess.clear();
+			fixedPattern.LogicWindows.push_back(zone);
+			CKoukuRaidChecks::Seed_Players(room, boss, MECHANIC_CARD_COLOR::RED);
+			events.clear();
+			output = {};
+			CKoukuSaydonLogicRuntime::Build(fixedPattern, boss, 400u, fixedLedger);
+			CKoukuSaydonLogicRuntime::Update(
+				boss,
+				fixedPattern,
+				fixedLedger,
+				room->m_Players,
+				catalog,
+				nullptr,
+				400u,
+				events,
+				output);
+			tests.Require(
+				events.empty() && room->m_Players.at(1u).iCurrentHp == 1000u,
+				"Same-pattern safe zones suppress fixed damage through the common result gate");
+
+			array<wchar_t, 32768u> candidatePath{};
+			const auto length = GetEnvironmentVariableW(
+				L"LOSTARK_KOUKU_DICE_TEST_ROWS",
+				candidatePath.data(),
+				static_cast<DWORD>(candidatePath.size()));
+
+			if (length && length < candidatePath.size())
+			{
+				const std::filesystem::path path(candidatePath.data());
+				ifstream input(path, std::ios::binary);
+				const string rows((std::istreambuf_iterator<char>(input)), {});
+				GameplayDataRevision hash{};
+				CGameplayCatalog draft;
+				const bool admitted = !rows.empty() &&
+									  CGameData_Manager::Hash_GameplayFileForAdmission(path, hash, status) &&
+									  draft.Load_DraftKoukuProduct(catalog, rows, hash);
+
+				if (!admitted)
+				{
+					std::cout << "Dice draft: " << draft.Get_Status() << '\n';
+				}
+
+				tests.Require(admitted, "Actual prepared Dice rows pass the native transactional draft parser");
+
+				if (admitted)
+				{
+					const auto* patterns = draft.Find_BossPatterns("ENCOUNTER_KOUKUSAYDON_G1");
+
+					// 기본 P78 검사는 기존 게시 계약을 그대로 지킨다. 새 Pattern 검사는 호출자가
+					// 지정한 draft ID만 사용하여 정본에 예제를 추가하지 않고 실제 소비 경로를 검증한다.
+					array<char, 256u> requestedPattern{};
+					const auto requestedLength = GetEnvironmentVariableA(
+						"LOSTARK_KOUKU_DICE_TEST_PATTERN",
+						requestedPattern.data(),
+						static_cast<DWORD>(requestedPattern.size()));
+
+					if (requestedLength == 0u)
+					{
+						set<MECHANIC_CARD_SYMBOL> exact;
+
+						if (patterns)
+						{
+							for (const auto& pattern : *patterns)
+							{
+								if (pattern.strPatternId == "KOUKUSAYDON_G1_PATTERN_78")
+								{
+									for (const auto& trigger : pattern.MechanicTriggers)
+									{
+										if (trigger.ProjectileCardSymbols.size() == 1u &&
+											trigger.ProjectileHits.size() == 1u &&
+											trigger.ProjectileHits.front().iDamagePercent == 90u)
+										{
+											exact.insert(trigger.ProjectileCardSymbols.front());
+										}
+									}
+								}
+							}
+						}
+
+						tests.Require(
+							exact ==
+								set<MECHANIC_CARD_SYMBOL>{
+									MECHANIC_CARD_SYMBOL::HEART,
+									MECHANIC_CARD_SYMBOL::SPADE,
+									MECHANIC_CARD_SYMBOL::CLUB,
+									MECHANIC_CARD_SYMBOL::DIAMOND},
+							"Native P78 parser retains all four authored suit cards and 90% maximum-HP contact damage");
+					}
+					else if (requestedLength < requestedPattern.size())
+					{
+						const BOSS_PATTERN_DEFINITION* selected = nullptr;
+
+						if (patterns)
+						{
+							for (const auto& candidate : *patterns)
+							{
+								if (candidate.strPatternId == requestedPattern.data())
+								{
+									selected = &candidate;
+								}
+							}
+						}
+
+						tests.Require(
+							selected != nullptr,
+							"The explicit new Dice Pattern ID resolves in its prepared draft");
+
+						const BOSS_PATTERN_LOGIC_WINDOW* binding = nullptr;
+						const BOSS_PATTERN_MECHANIC_TRIGGER* pursuit = nullptr;
+
+						if (selected)
+						{
+							for (const auto& window : selected->LogicWindows)
+							{
+								if (window.eKind == BOSS_PATTERN_LOGIC_KIND::CARD_DICE_BIND)
+								{
+									binding = &window;
+								}
+							}
+
+							if (binding)
+							{
+								for (const auto& trigger : selected->MechanicTriggers)
+								{
+									if (trigger.eKind == BOSS_PATTERN_MECHANIC_TRIGGER_KIND::PURSUIT_PROJECTILES &&
+										trigger.iStartMs == binding->iStartMs &&
+										trigger.iDurationMs == binding->iDurationMs)
+									{
+										pursuit = &trigger;
+									}
+								}
+							}
+						}
+
+						tests.Require(
+							binding && pursuit && pursuit->bProjectileHoming &&
+								pursuit->ProjectileVisualIds.size() == 4u &&
+								pursuit->ProjectileCardSymbols.size() == 4u,
+							"One new Dice Duration projects its bind and four-suit homing policy on the same window");
+
+						if (selected && binding && pursuit && pursuit->bProjectileHoming &&
+							!pursuit->ProjectileCardSymbols.empty() && pursuit->iProjectileCountPerWave)
+						{
+							// 실제 Room ledger에 등록해야 Pursuit가 자유 플레이어 ID를 읽는다.
+							// target 선택, 카드 생성, 접촉, Stop을 별도 모의 구현으로 대체하지 않는다.
+							for (const unsigned count : {1u, 4u})
+							{
+								const uint32_t baseTick = 30000u + count * 1000u;
+								const auto start = baseTick + CKoukuSaydonLogicRuntime::Ticks_FromMs(binding->iStartMs);
+								const auto end = start + CKoukuSaydonLogicRuntime::Ticks_FromMs(binding->iDurationMs);
+
+								CKoukuRaidChecks::Seed(room, count, boss, selected, baseTick);
+								CKoukuRaidChecks::Update2(room, boss, selected, catalog, start - 1u);
+								tests.Require(
+									CKoukuRaidChecks::Bound(room) == 0u &&
+										room->m_CombatObjectRuntime.Get_LiveObjects().empty(),
+									"New Dice draft has neither binds nor cards before its start tick");
+								CKoukuRaidChecks::Update2(room, boss, selected, catalog, start);
+								CKoukuRaidChecks::Update2(room, boss, selected, catalog, start);
+
+								const auto freeId = boss.iPatternTargetEntityId;
+
+								auto free = CKoukuRaidChecks::Find_Players3(
+									freeId,
+									room->m_Players.begin(),
+									room->m_Players.end());
+								const auto& cards = room->m_CombatObjectRuntime.Get_LiveObjects();
+								// 1인과 4인 파티에 새 주사위를 적용한다.
+								// 묶이지 않은 한 자리는 실제 참가자에게 돌아가야 하므로 가이드 AI가 그 자리를 차지하는지도 함께 본다.
+								tests.Require(
+									free != room->m_Players.end() && !free->second.bPatternBound &&
+										CKoukuRaidChecks::Bound(room) == count - 1u &&
+										!room->m_Players.at(99u).bPatternBound,
+									"New Dice selects one free human for solo and four players while excluding Guide AI");
+
+								tests.Require(
+									cards.size() == pursuit->iProjectileCountPerWave &&
+										CKoukuRaidChecks::Check_Cards(freeId, cards.begin(), cards.end()),
+									"New Dice births exactly one authored volley and locks every card to the selected human");
+
+								if (free == room->m_Players.end() || cards.empty())
+								{
+									continue;
+								}
+
+								const auto before = cards.front().LiveState.CurrentPose;
+								free->second.fPositionX = -80.f;
+								free->second.fPositionZ = 65.f;
+								vector<DAMAGE_EVENT> damage;
+								room->m_CombatObjectRuntime
+									.Update(room->m_Players, room->m_WorldEntities, catalog, .034f, start + 1u, damage);
+
+								const auto& moving = room->m_CombatObjectRuntime.Get_LiveObjects();
+								tests.Require(
+									!moving.empty() && moving.front().iLockedTargetNetEntityId == freeId &&
+										moving.front().LiveState.CurrentPose.fPositionX < before.fPositionX &&
+										moving.front().LiveState.CurrentPose.fDirectionX < 0.f &&
+										moving.front().LiveState.CurrentPose.fDirectionZ > 0.f,
+									"New Dice cards turn and move toward the same player's changed authoritative position");
+
+								if (moving.empty())
+								{
+									continue;
+								}
+
+								const auto interceptedId = moving.front().iCombatObjectId;
+								const auto interceptedPose = moving.front().LiveState.CurrentPose;
+								const auto interceptedSymbol = moving.front().eDamageImmuneCardSymbol;
+
+								auto victim = count == 1u ? free
+														  : CKoukuRaidChecks::Find_Players4(
+																room->m_Players.begin(),
+																room->m_Players.end());
+
+								tests.Require(
+									victim != room->m_Players.end(),
+									"New Dice contact fixture finds its selected human or bound interceptor");
+
+								if (victim == room->m_Players.end())
+								{
+									continue;
+								}
+
+								for (auto& [id, player] : room->m_Players)
+								{
+									player.fPositionX = player.fPositionZ = 10000.f;
+								}
+
+								victim->second.fPositionX = interceptedPose.fPositionX;
+								victim->second.fPositionZ = interceptedPose.fPositionZ;
+								victim->second.eMechanicCardSymbol = interceptedSymbol;
+
+								const auto hp = victim->second.iCurrentHp;
+								damage.clear();
+								room->m_CombatObjectRuntime.Update(
+									room->m_Players,
+									room->m_WorldEntities,
+									catalog,
+									.0001f,
+									start + 2u,
+									damage);
+
+								const auto& afterContact = room->m_CombatObjectRuntime.Get_LiveObjects();
+
+								tests.Require(
+									victim->second.iCurrentHp == hp && !victim->second.bPatternBound &&
+										damage.empty() &&
+										CKoukuRaidChecks::Has_AfterContact(
+											interceptedId,
+											afterContact.begin(),
+											afterContact.end()),
+									"New Dice matching contact retires the card and releases its captive without damage");
+								// 반복 발사는 같은 대상 ID를 유지하며 visual 순서의 문양을 순환한다.
+								// 시각 이동 검사는 별도 seed에서 수행해 이전 카드의 접촉 결과와 섞지 않는다.
+								CKoukuRaidChecks::Seed(room, count, boss, selected, baseTick);
+								CKoukuRaidChecks::Update2(room, boss, selected, catalog, start);
+
+								const auto interval = CKoukuSaydonLogicRuntime::Ticks_FromMs(pursuit->iSpawnIntervalMs);
+
+								if (pursuit->iSpawnIntervalMs && interval)
+								{
+									for (uint32_t wave = 1u; wave < 4u && start + wave * interval < end; ++wave)
+									{
+										const auto due = start + wave * interval;
+										CKoukuRaidChecks::Update2(room, boss, selected, catalog, due - 1u);
+										tests.Require(
+											room->m_CombatObjectRuntime.Get_LiveObjects().size() ==
+												wave * pursuit->iProjectileCountPerWave,
+											"New Dice repeated volley waits for its exact authored interval");
+										CKoukuRaidChecks::Update2(room, boss, selected, catalog, due);
+										CKoukuRaidChecks::Update2(room, boss, selected, catalog, due);
+
+										const auto& repeated = room->m_CombatObjectRuntime.Get_LiveObjects();
+										bool ordered =
+											repeated.size() == (wave + 1u) * pursuit->iProjectileCountPerWave;
+
+										for (size_t index = 0u; index < repeated.size(); ++index)
+										{
+											ordered = ordered &&
+													  repeated[index].iLockedTargetNetEntityId ==
+														  boss.iPatternTargetEntityId &&
+													  repeated[index].eDamageImmuneCardSymbol ==
+														  pursuit->ProjectileCardSymbols
+															  [index % pursuit->ProjectileCardSymbols.size()];
+										}
+
+										tests.Require(
+											ordered,
+											"New Dice repeats once per interval and cycles authored suits without changing its free target");
+									}
+								}
+
+								CKoukuRaidChecks::Seed(room, count, boss, selected, baseTick);
+								CKoukuRaidChecks::Update2(room, boss, selected, catalog, start);
+
+								const auto liveBeforeEnd = room->m_CombatObjectRuntime.Get_LiveObjects().size();
+								CKoukuRaidChecks::Update2(room, boss, selected, catalog, end);
+								tests.Require(
+									CKoukuRaidChecks::Bound(room) == 0u &&
+										liveBeforeEnd == pursuit->iProjectileCountPerWave &&
+										room->m_CombatObjectRuntime.Get_LiveObjects().size() == liveBeforeEnd,
+									"New Dice Duration end releases binds while preserving the existing pursuit tail contract");
+								CKoukuRaidChecks::Seed(room, count, boss, selected, baseTick);
+								CKoukuRaidChecks::Update2(room, boss, selected, catalog, start);
+								auto& foreign = room->m_Players[98u];
+								foreign.iPlayerId = 98u;
+								foreign.iNetEntityId = 198u;
+								foreign.bPatternBound = true;
+								foreign.iPatternBindOwnerNetEntityId = 999u;
+								foreign.iPatternBindSequence = 9u;
+								room->Clear_KoukuSaydonPatternTest(false, "new Dice draft contract Stop");
+								tests.Require(
+									room->m_CombatObjectRuntime.Get_LiveObjects().empty() && foreign.bPatternBound &&
+										CKoukuRaidChecks::Bound(room) == 1u,
+									"Explicit Stop cancels new Dice cards and preserves another owner's bind");
+							}
+						}
+					}
+					else
+					{
+						tests.Require(false, "The requested Dice draft Pattern ID fits the bounded test input");
+					}
+				}
+			}
+
+			std::cout << "failures : " << tests.failures << '\n';
+			*static_cast<int*>(opaque) = tests.failures ? 1 : 0;
+		}
+	};
+
+	const auto execute = &TEST_EXECUTE::Run;
+
+	if (!Run_WithContractWorkerStack(execute, &result))
+	{
+		return 1;
+	}
+
+	return result;
+}
+
+// 검사 호출 · main(Main.cpp)
+int CServerGameplayContractRunner::Run_KoukuJokerAimContracts()
+{
+	int result = 1;
+
+	struct TEST_EXECUTE final
+	{
+		static void Run(void* opaque)
+		{
+			TESTS tests;
+			auto room = make_unique<CGameRoom>(WORLD_ID::KOUKUSAYDON_ARENA);
+			tests.Require(room->Is_Ready(), "Joker aim fixture loads the actual published world and Product");
+
+			if (!room->Is_Ready())
+			{
+				*static_cast<int*>(opaque) = 1;
+				return;
+			}
+
+			auto& catalog = room->m_GameplayCatalog;
+			string status;
+			const auto* pattern =
+				CKoukuSaydonBrain::Find_AnimationOnlyPattern(catalog.Active(), "KOUKUSAYDON_G1_PATTERN_13", status);
+			vector<const BOSS_PATTERN_MECHANIC_TRIGGER*> selections;
+
+			if (pattern)
+			{
+				for (const auto& trigger : pattern->MechanicTriggers)
+				{
+					if (trigger.eKind == BOSS_PATTERN_MECHANIC_TRIGGER_KIND::BOSS_RANDOM_TARGET_PRESENTATION)
+					{
+						selections.push_back(&trigger);
+					}
+				}
+			}
+
+			tests.Require(
+				selections.size() == 3u && selections[0]->iStartMs == 0u && selections[0]->iDurationMs == 2658u &&
+					selections[1]->iStartMs == 6244u && selections[1]->iDurationMs == 2658u &&
+					selections[2]->iStartMs == 12587u && selections[2]->iDurationMs == 5323u,
+				"Published P13 preserves all three authored Duration boundaries 0-2658, 6244-8902 and 12587-17910 ms");
+
+			if (selections.size() != 3u)
+			{
+				*static_cast<int*>(opaque) = 1;
+				return;
+			}
+
+			const auto* placement = room->Find_Placement("boss.koukusaydon.g2.big-saydon");
+			SERVER_WORLD_ENTITY entity;
+			const bool spawned = placement && room->Build_WorldEntity(*placement, room->m_iNextNetEntityId, entity);
+			tests.Require(spawned, "Joker uses its actual Gate 2 big Saydon body");
+
+			if (!spawned)
+			{
+				*static_cast<int*>(opaque) = 1;
+				return;
+			}
+
+			++room->m_iNextNetEntityId;
+			room->m_WorldEntities.push_back(std::move(entity));
+
+			const auto bossId = room->m_WorldEntities.back().iNetEntityId;
+
+			CKoukuRaidChecks::Get_Boss(room, bossId)->fYawDegrees = 27.f;
+			auto& player = room->m_Players[941u];
+			player.iPlayerId = player.iNetEntityId = 941u;
+			player.iCurrentHp = player.iMaximumHp = 1000u;
+			player.isCombatReady = true;
+			player.eCharacterClass = CHARACTER_CLASS_ID::LANCE_MASTER;
+			player.iInvulnerableEndTick = 5000u;
+			player.fPositionX = CKoukuRaidChecks::Get_Boss(room, bossId)->fPositionX + 15.f;
+			player.fPositionY = CKoukuRaidChecks::Get_Boss(room, bossId)->fPositionY;
+			player.fPositionZ = CKoukuRaidChecks::Get_Boss(room, bossId)->fPositionZ;
+			C2S_DEBUG_KOUKUSAYDON_PATTERN_TEST_REQUEST request;
+			request.iRequestSequence = 1u;
+			request.eOperation = KOUKUSAYDON_PATTERN_TEST_OPERATION::PLAY_SELECTED;
+			request.strPatternId = pattern->strPatternId;
+			request.Scope.eWorldId = WORLD_ID::KOUKUSAYDON_ARENA;
+			request.Scope.strEncounterId = pattern->strEncounterId;
+			request.Scope.strGateId = "GATE2";
+			request.Scope.strBossPlacementId = placement->strPlacementId;
+			request.Scope.strBossArchetypeId = placement->strArchetypeId;
+			request.Scope.ExpectedGameplayRevision = catalog.Get_ActiveRevision();
+			request.Scope.iExpectedSourceRevision = CKoukuSaydonBrain::Resolve_ProductSourceRevision(catalog.Active());
+			S2C_DEBUG_KOUKUSAYDON_PATTERN_TEST_RESULT admitted;
+			tests.Require(
+				room->Evaluate_KoukuSaydonPatternTest(941u, request, admitted) ==
+					KOUKUSAYDON_PATTERN_TEST_RESULT::QUEUED,
+				"The actual P13 test admits its published target selection and hammer stages");
+
+			CKoukuRaidChecks::Tick(room);
+			auto* boss = CKoukuRaidChecks::Get_Boss(room, bossId);
+
+			if (!boss || boss->strPatternId != pattern->strPatternId)
+			{
+				tests.Require(false, "P13 starts on the actual room tick");
+				*static_cast<int*>(opaque) = 1;
+				return;
+			}
+
+			const auto sequence = boss->iPatternSequence, start = boss->iPatternStartTick;
+			const auto initialYaw = boss->fYawDegrees;
+			const array<unsigned, 3u> impactMs{4855u, 11225u, 20212u};
+
+			for (unsigned index = 0u; index < selections.size(); ++index)
+			{
+				const auto& selection = *selections[index];
+				const auto begin = start + CKoukuSaydonLogicRuntime::Ticks_FromMs(selection.iStartMs);
+				const auto end =
+					start + CKoukuSaydonLogicRuntime::Ticks_FromMs(selection.iStartMs + selection.iDurationMs);
+
+				CKoukuRaidChecks::Advance(room, begin);
+				boss = CKoukuRaidChecks::Get_Boss(room, bossId);
+				tests.Require(
+					boss && boss->iPatternTargetEntityId == player.iNetEntityId && !boss->Has_KoukuPresentationAim() &&
+						CKoukuRaidChecks::Close(boss->fYawDegrees, initialYaw),
+					"Each authored Duration start retains the selected identity and restores the preceding body yaw");
+
+				if (!boss)
+				{
+					break;
+				}
+
+				player.fPositionX = boss->fPositionX + 8.f;
+				player.fPositionZ = boss->fPositionZ - 7.f;
+				CKoukuRaidChecks::Advance(room, end - 1u);
+				boss = CKoukuRaidChecks::Get_Boss(room, bossId);
+				tests.Require(
+					boss && !boss->Has_KoukuPresentationAim() && CKoukuRaidChecks::Close(boss->fYawDegrees, initialYaw),
+					"Moving the selected player throughout the Duration does not turn the boss before END");
+
+				if (!boss)
+				{
+					break;
+				}
+
+				const array<float, 3u> aim{boss->fPositionX - 7.f - index, player.fPositionY, boss->fPositionZ + 12.f};
+				player.fPositionX = aim[0];
+				player.fPositionY = aim[1];
+				player.fPositionZ = aim[2];
+				CKoukuRaidChecks::Advance(room, end);
+				boss = CKoukuRaidChecks::Get_Boss(room, bossId);
+
+				const auto expectedYaw =
+					std::atan2(aim[0] - boss->fPositionX, aim[2] - boss->fPositionZ) * 57.295779513f - 90.f;
+
+				tests.Require(
+					boss->Has_KoukuPresentationAim() && boss->iPatternSequence == sequence &&
+						boss->fPatternTargetLastPositionX == aim[0] && boss->fPatternTargetLastPositionY == aim[1] &&
+						boss->fPatternTargetLastPositionZ == aim[2] &&
+						CKoukuRaidChecks::Close(boss->fYawDegrees, expectedYaw),
+					"The exact END tick captures current selected XYZ once and publishes the model-X aim through the unchanged occurrence yaw");
+
+				const auto pinYaw = boss->fYawDegrees;
+				player.fPositionX += 25.f;
+				player.fPositionZ -= 30.f;
+				CKoukuRaidChecks::Advance(room, start + CKoukuSaydonLogicRuntime::Ticks_FromMs(impactMs[index]) + 1u);
+				boss = CKoukuRaidChecks::Get_Boss(room, bossId);
+				tests.Require(
+					boss && boss->Has_KoukuPresentationAim() && boss->iPatternSequence == sequence &&
+						boss->fPatternTargetLastPositionX == aim[0] && boss->fPatternTargetLastPositionZ == aim[2] &&
+						CKoukuRaidChecks::Close(boss->fYawDegrees, pinYaw),
+					"The real room and later hammer attack stage preserve the END aim while the player moves elsewhere");
+				std::cout << "[JOKER END AIM] window=" << selection.strTriggerId << " start=" << begin << " end=" << end
+						  << " impact=" << room->m_iServerTick << " yaw=" << pinYaw << " original=" << initialYaw
+						  << '\n';
+			}
+
+			boss = CKoukuRaidChecks::Get_Boss(room, bossId);
+
+			if (boss)
+			{
+				auto completed = *boss;
+				room->m_KoukuSaydonBrain.Complete_Pattern(completed, room->m_iServerTick);
+				tests.Require(
+					!completed.Has_KoukuPresentationAim() && CKoukuRaidChecks::Close(completed.fYawDegrees, initialYaw),
+					"Natural pattern completion releases the occurrence aim and restores the original yaw");
+				room->Clear_KoukuSaydonPatternTest(false, "Joker aim cancellation contract");
+				boss = CKoukuRaidChecks::Get_Boss(room, bossId);
+				tests.Require(
+					boss && !boss->Has_KoukuPresentationAim() && CKoukuRaidChecks::Close(boss->fYawDegrees, initialYaw),
+					"Actual room cancellation and Brain Abort restore yaw before another pattern starts");
+
+				if (boss)
+				{
+					tests.Require(
+						room->m_KoukuSaydonBrain.Begin_Pattern(
+							*boss,
+							*pattern,
+							catalog.Get_ActiveRevision(),
+							room->m_iServerTick + 1u,
+							status) &&
+							!boss->Has_KoukuPresentationAim() && CKoukuRaidChecks::Close(boss->fYawDegrees, initialYaw),
+						"The next pattern begins in the original basis with no inherited Joker aim");
+					KOUKUSAYDON_LOGIC_LEDGER ledger;
+					CKoukuSaydonLogicRuntime::Build(*pattern, *boss, 2000u, ledger);
+					auto& window = ledger.PlayerTargetWindows.front();
+					window.iSelectedTargetNetEntityId = player.iNetEntityId;
+					window.LastSelectedTargetPosition =
+						array<float, 3u>{boss->fPositionX + 4.f, boss->fPositionY, boss->fPositionZ + 9.f};
+
+					const auto last = *window.LastSelectedTargetPosition;
+					player.iCurrentHp = 0u;
+					player.fPositionX += 99.f;
+					SERVER_PLAYER other;
+					other.iPlayerId = other.iNetEntityId = 942u;
+					other.iCurrentHp = 100u;
+					other.isCombatReady = true;
+					room->m_Players.emplace(other.iPlayerId, other);
+					room->Update_KoukuPlayerTargets(*boss, *pattern, ledger, catalog, window.iEndTick);
+					tests.Require(
+						boss->iPatternTargetEntityId == 941u && boss->fPatternTargetLastPositionX == last[0] &&
+							boss->fPatternTargetLastPositionZ == last[2] && boss->Has_KoukuPresentationAim(),
+						"A dead selected target retains its last valid aim point instead of selecting another living player");
+					boss->Restore_KoukuPresentationAim();
+					CKoukuSaydonLogicRuntime::Build(*pattern, *boss, 3000u, ledger);
+					auto& departed = ledger.PlayerTargetWindows.front();
+					departed.iSelectedTargetNetEntityId = 941u;
+					departed.LastSelectedTargetPosition = last;
+					room->m_Players.erase(941u);
+					room->Update_KoukuPlayerTargets(*boss, *pattern, ledger, catalog, departed.iEndTick);
+					tests.Require(
+						boss->iPatternTargetEntityId == 941u && boss->fPatternTargetLastPositionX == last[0] &&
+							boss->fPatternTargetLastPositionZ == last[2] && boss->Has_KoukuPresentationAim(),
+						"A departed selected target retains the same last valid point without retargeting");
+				}
+			}
+
+			std::cout << "failures : " << tests.failures << '\n';
+			*static_cast<int*>(opaque) = tests.failures ? 1 : 0;
+		}
+	};
+
+	const auto execute = &TEST_EXECUTE::Run;
+
+	return Run_WithContractWorkerStack(execute, &result) ? result : 1;
+}
+
+// 검사 호출 · CServerGameplayContractRunner::Run_KoukuRaid, CServerGameplayContractRunner::Run_DebugTeleport(ServerGameplayContractTests_DebugTeleport.cpp)
+void CServerGameplayContractRunner::Run_KoukuRaidIntegration(TESTS& tests)
+{
+	// 선택 관문의 현재 일정만 run에 고정한다. 실제 게시 catalog와 기존 HP 반복 consumer를 대조한다.
+	{
+		auto room = make_unique<CGameRoom>(WORLD_ID::KOUKUSAYDON_ARENA);
+		tests.Require(room->Is_Ready(), "Flow Preview room loads the actual published catalog and world");
+
+		if (room->Is_Ready())
+		{
+			const auto published = room->m_GameplayCatalog.Get_ActiveGeneration();
+			const auto* gate = published->Find_KoukuRaidGate("GATE3");
+			tests.Require(
+				gate && gate->Entries.size() >= 2u,
+				"Flow Preview uses a real published gate with multiple entries");
+
+			if (gate && gate->Entries.size() >= 2u)
+			{
+				KOUKU_RAID_FLOW_PREVIEW_WIRE preview;
+				preview.strFlowId = "flow.kouku.current-preview";
+				preview.strBingoSpecialPatternId = gate->strBingoSpecialPatternId;
+
+				for (size_t index = 0u; index < 2u; ++index)
+				{
+					const auto& entry = gate->Entries[1u - index];
+					preview.Entries.push_back(
+						{"preview.entry." + std::to_string(index),
+						 entry.strTargetId,
+						 entry.bBundle,
+						 entry.iWaitAfterMs});
+				}
+
+				preview.EntryGroups.push_back(
+					{"preview.hp-group",
+					 preview.Entries.front().strEntryId,
+					 preview.Entries.front().strEntryId,
+					 100u,
+					 false});
+				KOUKU_RAID_GATE_DEFINITION candidate;
+				string reason;
+				tests.Require(
+					published->Build_KoukuRaidFlowPreview("GATE3", preview, candidate, reason) &&
+						candidate.Entries.front().strTargetId == preview.Entries.front().strTargetId &&
+						candidate.strIntroPatternId == gate->strIntroPatternId &&
+						candidate.Arrivals.size() == gate->Arrivals.size() &&
+						candidate.iSequenceRevision == gate->iSequenceRevision,
+					"Flow Preview changes edited order and HP groups while retaining published Sequence and arrivals");
+				tests.Require(
+					candidate.Resolve_NextCompletedEntry(0u, 150u, 160u, 160u) == 0u &&
+						candidate.Resolve_NextCompletedEntry(0u, 100u, 160u, 160u) == 1u &&
+						candidate.Resolve_ReadyEntry(0u, 99u, 160u, 160u) == 1u,
+					"Preview HP groups use the native actual-health repeat and completed-entry transition");
+				vector<KOUKU_RAID_FLOW_PREVIEW_WIRE> invalidCases;
+				auto invalid = preview;
+				invalid.Entries.front().strTargetId = "pattern.unknown";
+				invalidCases.push_back(invalid);
+				invalid = preview;
+				invalid.Entries[1u].strEntryId = invalid.Entries.front().strEntryId;
+				invalidCases.push_back(invalid);
+				invalid = preview;
+				invalid.strLoopStartEntryId = "entry.unknown";
+				invalidCases.push_back(invalid);
+				invalid = preview;
+				invalid.EntryGroups.push_back(invalid.EntryGroups.front());
+				invalidCases.push_back(invalid);
+				invalid = preview;
+				invalid.EntryGroups.front().strEndEntryId = "entry.unknown";
+				invalidCases.push_back(invalid);
+				invalid = preview;
+				invalid.EntryGroups.front().RepeatUntilHealthBars = 1001u;
+				invalidCases.push_back(invalid);
+				invalid = preview;
+				invalid.strLoopStartEntryId = invalid.Entries.front().strEntryId;
+				invalidCases.push_back(invalid);
+				invalid = preview;
+				invalid.strBingoSpecialPatternId = "pattern.other-special";
+				invalidCases.push_back(invalid);
+				invalid = preview;
+				invalid.Entries.front().bBundle = true;
+				invalid.Entries.front().strTargetId = "bundle.unknown";
+				invalidCases.push_back(invalid);
+
+				for (const auto& value : invalidCases)
+				{
+					const auto oldTarget = candidate.Entries.front().strTargetId;
+					tests.Require(
+						!published->Build_KoukuRaidFlowPreview("GATE3", value, candidate, reason) && !reason.empty() &&
+							candidate.Entries.front().strTargetId == oldTarget,
+						"Invalid Flow Preview leaves the prior staged gate unchanged");
+				}
+
+				auto& player = room->m_Players[1u];
+				player.iPlayerId = 1u;
+				player.iSessionId = 501u;
+				player.iNetEntityId = 101u;
+				player.iCurrentHp = player.iMaximumHp = 100000000u;
+				player.isCombatReady = true;
+				player.eCharacterClass = CHARACTER_CLASS_ID::LANCE_MASTER;
+				room->m_PlayerIdBySessionId[501u] = 1u;
+
+				auto connection = std::make_shared<CClientSession>(
+					501u,
+					INVALID_SOCKET,
+					CClientSession::FRAME_HANDLER{},
+					CClientSession::CLOSED_HANDLER{});
+
+				connection->m_isSendRunning.store(true);
+				room->m_Sessions.emplace(501u, connection);
+				C2S_DEBUG_KOUKUSAYDON_RAID_REQUEST request;
+				request.iRequestSequence = 1u;
+				request.eWorldId = WORLD_ID::KOUKUSAYDON_ARENA;
+				request.strStartGateId = "GATE3";
+				request.ExpectedGameplayRevision = room->m_GameplayCatalog.Get_ActiveRevision();
+				request.iActionSourceRevision = CKoukuSaydonBrain::Resolve_ProductSourceRevision(*published);
+				request.iSequenceSourceRevision = gate->iSequenceRevision;
+				request.FlowPreview = preview;
+
+				auto overflow = request;
+				overflow.FlowPreview->EntryGroups.front().RepeatUntilHealthBars = 1000u;
+
+				const auto beforeCount = room->m_WorldEntities.size();
+				const auto beforeEpoch = room->m_KoukuRaid.Get_NextEpoch();
+				tests.Require(
+					!room->Begin_KoukuRaidPreparation(501u, overflow, reason) &&
+						room->m_WorldEntities.size() == beforeCount &&
+						room->m_KoukuRaid.Get_NextEpoch() == beforeEpoch && !room->m_KoukuRaid.Get_Run().FlowPreview,
+					"HP beyond the actual primary boss maximum is rejected before room commit");
+				CPacketWriter requestWriter;
+				tests.Require(
+					Write_Message(requestWriter, request),
+					"Kouku Flow Preview writes through the production START codec");
+				CPacketReader requestReader{requestWriter.Get_Buffer()};
+				C2S_DEBUG_KOUKUSAYDON_RAID_REQUEST decoded;
+				tests.Require(
+					Read_Message(requestReader, decoded) && decoded.FlowPreview &&
+						decoded.FlowPreview->Entries.front().strTargetId == preview.Entries.front().strTargetId,
+					"Kouku Flow Preview round-trips without changing order or HP input");
+
+				const auto previousCache = room->m_pKoukuPublishedProductGeneration;
+				tests.Require(
+					room->Begin_KoukuRaidPreparation(501u, request, reason) &&
+						room->m_KoukuRaid.Get_Run().FlowPreview &&
+						room->m_KoukuRaid.Get_Run().State.bPatternFlowPreview &&
+						room->m_KoukuRaid.Get_Run().State.strSequencePatternId == gate->strIntroPatternId,
+					"Edited Kouku Flow Preview enters the same bounded participant preparation in both builds");
+
+				const auto epoch = room->m_KoukuRaid.Get_Run().State.iRunEpoch;
+				const auto* selected = room->m_KoukuRaid.Resolve_Gate("GATE3");
+				tests.Require(
+					selected && selected->strFlowId == preview.strFlowId &&
+						room->m_KoukuRaid.Resolve_Gate("BINGO") ==
+							room->m_KoukuRaid.Get_Run().pCatalog->Find_KoukuRaidGate("BINGO") &&
+						room->m_pKoukuPublishedProductGeneration == previousCache,
+					"Only the selected gate sees the preview; subsequent gates and published cache remain unchanged");
+				request.FlowPreview->Entries.front().strTargetId = "pattern.changed-after-start";
+				tests.Require(
+					selected && selected->Entries.front().strTargetId == preview.Entries.front().strTargetId &&
+						!room->Begin_KoukuRaidPreparation(501u, request, reason) &&
+						room->m_KoukuRaid.Get_Run().State.iRunEpoch == epoch,
+					"A changed caller draft or rejected live START cannot mutate the pinned run");
+				S2C_KOUKUSAYDON_RAID_STATE state;
+				tests.Require(
+					room->m_KoukuRaid.Build_Snapshot(room->m_iServerTick, state) && state.bPatternFlowPreview,
+					"Every participant can read the authoritative preview preparation flag");
+				CPacketWriter stateWriter;
+				tests.Require(Write_Message(stateWriter, state), "Preview raid state uses the production codec");
+				CPacketReader stateReader{stateWriter.Get_Buffer()};
+				S2C_KOUKUSAYDON_RAID_STATE stateDecoded;
+				tests.Require(
+					Read_Message(stateReader, stateDecoded) && stateDecoded.bPatternFlowPreview,
+					"Preview state flag survives the participant wire contract");
+				room->Stop_KoukuRaid("preview contract stop");
+				tests.Require(
+					!room->m_KoukuRaid.Get_Run().FlowPreview &&
+						!room->m_KoukuRaid.Get_Run().State.bPatternFlowPreview &&
+						room->m_pKoukuPublishedProductGeneration == previousCache &&
+						room->m_WorldEntities.size() == beforeCount,
+					"Stopping preparation releases the overlay and preserves actors and published cache");
+				request.iRequestSequence = 2u;
+				request.FlowPreview.reset();
+				tests.Require(
+					room->Begin_KoukuRaidPreparation(501u, request, reason) &&
+						!room->m_KoukuRaid.Get_Run().FlowPreview &&
+						!room->m_KoukuRaid.Get_Run().State.bPatternFlowPreview &&
+						room->m_KoukuRaid.Get_Run().State.strSequencePatternId == gate->strIntroPatternId &&
+						room->m_KoukuRaid.Resolve_Gate("GATE3") ==
+							room->m_KoukuRaid.Get_Run().pCatalog->Find_KoukuRaidGate("GATE3"),
+					"A later standard START uses only the published flow and cannot reuse the previous preview");
+				room->Stop_KoukuRaid("standard contract cleanup");
+			}
+		}
+	}
+
+	// 판단 1. 실제 게시 패턴과 READY 소비자를 사용해 네 관문의 Flow 전용 입장을 확인한다.
+	// 준비 실패는 기존 actor/위치를 보존하고 성공은 입장 Sequence 없이 기존 전투 consumer로 간다.
+	for (uint8_t gateIndex = 1u; gateIndex <= 4u; ++gateIndex)
+	{
+		auto room = make_unique<CGameRoom>(WORLD_ID::KOUKUSAYDON_ARENA);
+		tests.Require(room->Is_Ready(), "Pattern-only Flow fixture loads the real published world");
+
+		if (!room->Is_Ready())
+		{
+			continue;
+		}
+
+		const auto published = room->m_GameplayCatalog.Get_ActiveGeneration();
+		const string gateId = gateIndex == 4u ? "BINGO" : "GATE" + std::to_string(gateIndex);
+		const auto* gate = published->Find_KoukuRaidGate(gateId);
+		tests.Require(gate && !gate->Entries.empty(), "Pattern-only Flow has a published first entry");
+
+		if (!gate || gate->Entries.empty())
+		{
+			continue;
+		}
+
+		// 이미 소환해 둔 같은 관문의 보스가 있는 실제 편집 상황을 만든다.
+		// 실패는 이 identity/HP를 보존하고 성공은 이 actor를 제거한 새 전투 하나만 남겨야 한다.
+		const auto* oldPlacement = room->Find_Placement(gate->strPrimaryBossPlacementId);
+		SERVER_WORLD_ENTITY oldBoss;
+		const auto oldBossId = room->m_iNextNetEntityId;
+		const bool oldBossBuilt = oldPlacement && room->Build_WorldEntity(*oldPlacement, oldBossId, oldBoss);
+		tests.Require(oldBossBuilt, "Pattern-only fixture begins with an existing primary boss");
+
+		if (!oldBossBuilt)
+		{
+			continue;
+		}
+
+		++room->m_iNextNetEntityId;
+		oldBoss.iCurrentHp = (std::max<uint64_t>)(1u, oldBoss.iMaximumHp / 2u);
+
+		const auto oldBossHp = oldBoss.iCurrentHp;
+		room->m_WorldEntities.push_back(std::move(oldBoss));
+
+		for (unsigned id = 1u; id <= 2u; ++id)
+		{
+			auto& player = room->m_Players[id];
+			player.iPlayerId = id;
+			player.iSessionId = 500u + id;
+			player.iNetEntityId = 100u + id;
+			player.iCurrentHp = player.iMaximumHp = 100000000u;
+			player.eCharacterClass = CHARACTER_CLASS_ID::LANCE_MASTER;
+			player.isCombatReady = true;
+			player.fPositionX = 27.8f + .2f * id;
+			player.fPositionY = .45f;
+			player.fPositionZ = -67.7f;
+			room->m_PlayerIdBySessionId[player.iSessionId] = id;
+
+			auto connection = std::make_shared<CClientSession>(
+				player.iSessionId,
+				INVALID_SOCKET,
+				CClientSession::FRAME_HANDLER{},
+				CClientSession::CLOSED_HANDLER{});
+
+			connection->m_isSendRunning.store(true);
+			room->m_Sessions.emplace(player.iSessionId, connection);
+		}
+
+		C2S_DEBUG_KOUKUSAYDON_RAID_REQUEST request;
+		request.iRequestSequence = 1u;
+		request.eWorldId = WORLD_ID::KOUKUSAYDON_ARENA;
+		request.strStartGateId = gateId;
+		request.ExpectedGameplayRevision = room->m_GameplayCatalog.Get_ActiveRevision();
+		request.iActionSourceRevision = CKoukuSaydonBrain::Resolve_ProductSourceRevision(*published);
+		request.iSequenceSourceRevision = gate->iSequenceRevision;
+		request.FlowPreview.emplace();
+		request.FlowPreview->strFlowId = "flow.pattern-only." + gateId;
+		request.FlowPreview->strBingoSpecialPatternId = gate->strBingoSpecialPatternId;
+
+		// Bingo의 첫 board-control 행은 즉시 완료될 수 있으므로 실제 재생 행을 고른다.
+		const auto& first = gate->Entries.at(gateIndex == 4u && gate->Entries.size() > 1u ? 1u : 0u);
+		request.FlowPreview->Entries.push_back({"preview.first", first.strTargetId, first.bBundle, first.iWaitAfterMs});
+		string reason;
+		const auto previousPlayers = room->m_Players;
+		const auto previousEntityCount = room->m_WorldEntities.size();
+		tests.Require(
+			room->Begin_KoukuRaidPreparation(501u, request, reason),
+			"Pattern-only Flow enters normal resource preparation");
+		auto& run = room->m_KoukuRaid.Get_Run();
+
+		if (run.State.ePhase != KOUKUSAYDON_RAID_PHASE::PREPARING)
+		{
+			continue;
+		}
+
+		tests.Require(
+			run.State.strSequencePatternId == (gateIndex == 4u ? "" : gate->strIntroPatternId) &&
+				run.State.bPatternFlowPreview,
+			"Pattern-only preparation retains wire metadata without entering the cinematic phase");
+
+		auto ready = run.Request;
+		ready.FlowPreview.reset();
+		ready.eOperation = KOUKUSAYDON_RAID_OPERATION::READY;
+		ready.iExpectedRunEpoch = run.State.iRunEpoch;
+		++ready.iRequestSequence;
+		tests.Require(
+			room->Apply_KoukuRaidReadiness(501u, ready, reason),
+			"First participant acknowledges pattern resources");
+		room->m_iServerTick = 10u;
+		room->Update_KoukuRaid(10u);
+		tests.Require(
+			run.State.ePhase == KOUKUSAYDON_RAID_PHASE::PREPARING && !room->Enter_KoukuRaidCombat(gateIndex, 10u) &&
+				room->m_WorldEntities.size() == previousEntityCount &&
+				CKoukuRaidChecks::Old_ActorPreserved(room, oldBossId, gate, oldBossHp) &&
+				room->m_Players.at(1u).fPositionX == previousPlayers.at(1u).fPositionX,
+			"Partial READY preserves the existing boss identity and HP before entry");
+		tests.Require(
+			room->Apply_KoukuRaidReadiness(502u, ready, reason),
+			"Every participant acknowledges the same pattern resources");
+		room->m_PlayerIdBySessionId.erase(502u);
+		tests.Require(
+			!room->Enter_KoukuRaidCombat(gateIndex, 11u) && run.State.ePhase == KOUKUSAYDON_RAID_PHASE::PREPARING &&
+				room->m_WorldEntities.size() == previousEntityCount &&
+				CKoukuRaidChecks::Old_ActorPreserved(room, oldBossId, gate, oldBossHp) &&
+				room->m_Players.at(1u).fPositionX == previousPlayers.at(1u).fPositionX,
+			"A changed session binding preserves the existing boss identity, HP and player position");
+		room->m_PlayerIdBySessionId[502u] = 2u;
+		room->m_iServerTick = 11u;
+		room->Update_KoukuRaid(11u);
+		tests.Require(
+			run.State.ePhase == KOUKUSAYDON_RAID_PHASE::COMBAT && run.State.strSequencePatternId.empty() &&
+				run.State.strGateId == gateId && run.State.bPatternFlowPreview &&
+				run.iPrimaryBossId != INVALID_NET_ENTITY_ID,
+			"All READY starts the selected gate combat directly without a cinematic or Gate 3 entrance interaction");
+
+		tests.Require(
+			CKoukuRaidChecks::Count_WorldEntities(gate, room->m_WorldEntities.begin(), room->m_WorldEntities.end()) ==
+					1 &&
+				(std::ranges::find(room->m_WorldEntities, oldBossId, &SERVER_WORLD_ENTITY::iNetEntityId) ==
+				 room->m_WorldEntities.end()),
+			"Pattern-only combat removes the old primary boss and commits exactly one new placement");
+
+		if (run.State.ePhase == KOUKUSAYDON_RAID_PHASE::COMBAT)
+		{
+			const auto firstTick = run.iNextEntryTick;
+			room->m_iServerTick = firstTick;
+			room->Update_KoukuRaid(firstTick);
+			tests.Require(
+				run.bEntryRunning && run.State.strFlowEntryId == "preview.first" &&
+					run.State.strSequencePatternId.empty(),
+				"Pattern-only entry starts the pinned Flow through the normal scheduler");
+		}
+
+		room->Stop_KoukuRaid("pattern-only contract cleanup");
+	}
+
+	for (const auto& [marioPattern, bars] : array<pair<const char*, unsigned>, 4u>{
+			 {{"KOUKUSAYDON_G1_PATTERN_88", 155u},
+			  {"KOUKUSAYDON_G1_PATTERN_91", 125u},
+			  {"KOUKUSAYDON_G1_PATTERN_92", 80u},
+			  {"KOUKUSAYDON_G1_PATTERN_93", 55u}}})
+	{
+		auto room = make_unique<CGameRoom>(WORLD_ID::KOUKUSAYDON_ARENA);
+		auto& run = room->m_KoukuRaid.Get_Run();
+		run.pCatalog = room->m_GameplayCatalog.Get_ActiveGeneration();
+		run.iOwnerSessionId = 501u;
+		run.PlayerIds = {1u};
+		run.State.iRunEpoch = 1u;
+		run.State.iOwnerPlayerId = 1u;
+		run.State.ParticipantPlayerIds = run.PlayerIds;
+		run.State.strGateId = "GATE3";
+		run.State.ePhase = KOUKUSAYDON_RAID_PHASE::CINEMATIC;
+		run.State.PinnedGameplayRevision = room->m_GameplayCatalog.Get_ActiveRevision();
+		run.State.iActionSourceRevision = CKoukuSaydonBrain::Resolve_ProductSourceRevision(*run.pCatalog);
+		auto& player = room->m_Players[1u];
+		player.iPlayerId = 1u;
+		player.iSessionId = 501u;
+		player.iNetEntityId = 101u;
+		player.iCurrentHp = player.iMaximumHp = 100000000u;
+		player.isCombatReady = true;
+		player.eCharacterClass = CHARACTER_CLASS_ID::LANCE_MASTER;
+		player.fPositionX = -2.45f;
+		player.fPositionY = 1.32f;
+		player.fPositionZ = 945.17f;
+		room->m_PlayerIdBySessionId[501u] = 1u;
+		room->m_iServerTick = 100u;
+
+		const bool spawned = room->Start_KoukuRaidCombat(100u);
+		tests.Require(spawned, "The published Gate 3 flow admits its live primary boss before a Mario threshold");
+
+		if (spawned)
+		{
+			const auto* gate = run.pCatalog->Find_KoukuRaidGate("GATE3");
+			auto mechanic = gate->Entries.begin();
+
+			for (; mechanic != gate->Entries.end(); ++mechanic)
+			{
+				const auto& entry = *mechanic;
+
+				if (entry.strTargetId == marioPattern)
+				{
+					break;
+				}
+			}
+
+			auto* boss = room->Find_KoukuSaydonArenaBoss("boss.koukusaydon.g3.saydon", "BOSS_KOUKUSAYDON_G3_SAYDON");
+			tests.Require(
+				boss && mechanic != gate->Entries.end(),
+				"The threshold fixture resolves the real Mario entry and actor");
+
+			if (boss && mechanic != gate->Entries.end())
+			{
+				const auto bossId = boss->iNetEntityId;
+				boss->iCurrentHp = static_cast<uint32_t>(
+					static_cast<uint64_t>(boss->iMaximumHp) * (bars + 1u) / boss->iMaximumHealthBars);
+				run.State.iFlowEntryIndex = static_cast<uint32_t>(mechanic - gate->Entries.begin() - 1u);
+				bool alive = true, entered = false, penaltyCompleted = false, continuedLoop = false,
+					 phaseTwoSeen = false;
+				uint32_t marioDeadline = 0u, previousFlowIndex = run.State.iFlowEntryIndex;
+
+				for (uint32_t tick = 190u; tick < 17500u && alive && !continuedLoop; ++tick)
+				{
+					room->m_iServerTick = tick;
+					player.iInvulnerableEndTick = tick + 600u;
+					player.iShield = 200000000u;
+					room->Prepare_KoukuTestTick(tick);
+					room->Update_KoukuPatternTails(tick);
+					boss = room->Find_KoukuSaydonArenaBoss("boss.koukusaydon.g3.saydon", "BOSS_KOUKUSAYDON_G3_SAYDON");
+
+					if (!boss)
+					{
+						alive = false;
+						break;
+					}
+
+					if (tick > 190u)
+					{
+						boss->iCurrentHp = static_cast<uint32_t>(
+							static_cast<uint64_t>(boss->iMaximumHp) * (bars - 1u) / boss->iMaximumHealthBars);
+					}
+
+					if (room->m_KoukuSaydonPatternTest.Request.strPatternId == marioPattern)
+					{
+						entered = true;
+
+						if (!marioDeadline && !room->m_KoukuSaydonPatternTest.Members.empty())
+						{
+							const auto& member = room->m_KoukuSaydonPatternTest.Members.front();
+							string status;
+							const auto* pattern =
+								CKoukuSaydonBrain::Find_AnimationOnlyPattern(*run.pCatalog, marioPattern, status);
+
+							if (member.iMarioEntryStartTick && pattern)
+							{
+								marioDeadline = member.iMarioEntryStartTick +
+												CKoukuSaydonLogicRuntime::Ticks_FromMs(pattern->iTimelineDurationMs);
+							}
+						}
+					}
+
+					room->Update_KoukuSaydonBoss(*boss, tick);
+					room->Commit_KoukuMechanicTriggers(tick);
+					phaseTwoSeen =
+						phaseTwoSeen || (boss->strPatternId == "KOUKUSAYDON_G1_PATTERN_33" && !player.iCurrentHp);
+					room->Update_KoukuWorldBodies(tick);
+
+					const auto receipt = room->m_KoukuSaydonPatternTestReceiptBySessionId.find(501u);
+					penaltyCompleted =
+						penaltyCompleted ||
+						(entered && !player.iCurrentHp &&
+						 receipt != room->m_KoukuSaydonPatternTestReceiptBySessionId.end() &&
+						 receipt->second.LastLifecycle &&
+						 receipt->second.LastLifecycle->eState == KOUKUSAYDON_PATTERN_TEST_LIFECYCLE_STATE::COMPLETED);
+					room->Update_KoukuRaid(tick);
+					continuedLoop = penaltyCompleted && run.bEntryRunning &&
+									run.State.iFlowEntryIndex < previousFlowIndex &&
+									run.State.iFlowEntryIndex > static_cast<uint32_t>(mechanic - gate->Entries.begin());
+					previousFlowIndex = run.State.iFlowEntryIndex;
+
+					alive = run.State.ePhase == KOUKUSAYDON_RAID_PHASE::COMBAT && CKoukuRaidChecks::Has_WorldEntities(
+																					  bossId,
+																					  room->m_WorldEntities.begin(),
+																					  room->m_WorldEntities.end());
+				}
+
+				tests.Require(
+					alive && entered && penaltyCompleted && continuedLoop && phaseTwoSeen && !player.iCurrentHp &&
+						run.State.iFlowEntryIndex > static_cast<uint32_t>(mechanic - gate->Entries.begin()) &&
+						run.bEntryRunning && room->m_KoukuSaydonPatternTest.Request.strPatternId != marioPattern,
+					"Mario 1/2/3/4 timeout bypasses shield/invulnerability, keeps players dead through phase 2 and repeats normal flow");
+
+				if (!alive || !penaltyCompleted || !continuedLoop)
+				{
+					std::cout << "[MARIO ENTRY] pattern=" << marioPattern << " deadline=" << marioDeadline
+							  << " hp=" << player.iCurrentHp << " reason=" << run.State.strReason
+							  << " status=" << room->m_strStatus << '\n';
+				}
+			}
+		}
+	}
+
+	Run_KoukuGate3Entry(tests);
+	CGameplayCatalog catalog;
+	tests.Require(catalog.Load(), "Raid integration loads the published candidate catalog");
+
+	// Use the actual Release trigger and gate-vote consumers, not a Debug START shortcut.
+	for (unsigned participantCount = 2u; participantCount <= 4u; ++participantCount)
+	{
+		for (unsigned scenario = 0u; scenario < 2u; ++scenario)
+		{
+			auto room = make_unique<CGameRoom>(WORLD_ID::KOUKUSAYDON_ARENA);
+			tests.Require(room->Is_Ready(), "Party product admission loads the published world and raid");
+
+			if (!room->Is_Ready())
+			{
+				continue;
+			}
+
+			vector<shared_ptr<CClientSession>> sessions;
+
+			for (unsigned id = 1u; id <= participantCount; ++id)
+			{
+				auto& player = room->m_Players[id];
+				player.iPlayerId = id;
+				player.iSessionId = 500u + id;
+				player.iNetEntityId = 100u + id;
+				player.iCurrentHp = player.iMaximumHp = 100u;
+				player.eCharacterClass = CHARACTER_CLASS_ID::LANCE_MASTER;
+				player.isCombatReady = true;
+				player.fPositionX = id == 1u ? 27.8f : 3.29f;
+				player.fPositionY = id == 1u ? .45f : 8.64f;
+				player.fPositionZ = id == 1u ? -67.7f : -10.69f;
+				room->m_PlayerIdBySessionId[player.iSessionId] = id;
+				room->m_PartyIdByPlayerId[id] = 77u;
+				room->m_PartyMembersByPartyId[77u].push_back(id);
+
+				auto connection = std::make_shared<CClientSession>(
+					player.iSessionId,
+					INVALID_SOCKET,
+					CClientSession::FRAME_HANDLER{},
+					CClientSession::CLOSED_HANDLER{});
+
+				connection->m_isSendRunning.store(true);
+				room->m_Sessions.emplace(player.iSessionId, connection);
+				sessions.push_back(std::move(connection));
+			}
+
+			auto& run = room->m_KoukuRaid.Get_Run();
+
+			if (participantCount == 2u && scenario == 0u)
+			{
+				const auto* publishedGate = catalog.Find_KoukuRaidGate("GATE1");
+				tests.Require(publishedGate != nullptr, "Revision rejection fixture uses the actual published G1 raid");
+
+				if (publishedGate)
+				{
+					const auto source = CKoukuSaydonBrain::Resolve_ProductSourceRevision(catalog);
+					C2S_DEBUG_KOUKUSAYDON_RAID_REQUEST stale;
+					stale.iRequestSequence = 1u;
+					stale.eWorldId = WORLD_ID::KOUKUSAYDON_ARENA;
+					stale.eOperation = KOUKUSAYDON_RAID_OPERATION::START;
+					stale.strStartGateId = "GATE1";
+					stale.ExpectedGameplayRevision = room->m_GameplayCatalog.Get_ActiveRevision();
+					stale.iActionSourceRevision = source + 1u;
+					stale.iSequenceSourceRevision = publishedGate->iSequenceRevision;
+
+					const auto nextEpoch = room->m_KoukuRaid.Get_NextEpoch();
+					const auto priorProduct = room->m_pKoukuPublishedProductGeneration;
+					const auto priorBossCount = room->m_WorldEntities.size();
+					string reason;
+					tests.Require(
+						!room->Begin_KoukuRaidPreparation(501u, stale, reason) &&
+							reason.find("Action revision mismatch") != string::npos &&
+							reason.find("requested " + std::to_string(source + 1u)) != string::npos &&
+							reason.find("published " + std::to_string(source)) != string::npos,
+						"Raid rejects an unpublished Action revision with its exact requested and published values");
+					stale.iActionSourceRevision = source;
+					++stale.iSequenceSourceRevision;
+					tests.Require(
+						!room->Begin_KoukuRaidPreparation(501u, stale, reason) &&
+							reason.find("Sequence revision mismatch") != string::npos &&
+							reason.find("requested " + std::to_string(stale.iSequenceSourceRevision)) != string::npos &&
+							reason.find("published " + std::to_string(publishedGate->iSequenceRevision)) !=
+								string::npos,
+						"Raid rejects an unpublished Sequence revision with its exact requested and published values");
+					tests.Require(
+						!run.State.iRunEpoch && room->m_KoukuRaid.Get_NextEpoch() == nextEpoch &&
+							room->m_pKoukuPublishedProductGeneration == priorProduct &&
+							room->m_WorldEntities.size() == priorBossCount &&
+							room->m_Players.at(1u).fPositionX == 27.8f && room->m_Players.at(1u).iCurrentHp == 100u,
+						"Revision rejection preserves the party, bosses, catalog and next epoch for the following exact-source retry");
+				}
+			}
+
+			if (scenario == 0u)
+			{
+				vector<SERVER_WORLD_TRANSFER_REQUEST> transfers;
+				vector<SERVER_INTERACT_PROMPT_EDGE> prompts;
+
+				room->m_Players.at(participantCount).TriggerMove.isActive = true;
+
+				const auto unusedEpoch = room->m_KoukuRaid.Get_NextEpoch();
+				CKoukuRaidChecks::Enter(room, transfers, prompts, 100u);
+				tests.Require(
+					room->m_KoukuRaid.Get_NextEpoch() == unusedEpoch,
+					"Temporary contact rejection preserves the next raid epoch");
+				tests.Require(
+					!run.State.iRunEpoch &&
+						room->m_strStatus == "All room participants must be alive and outside a transfer",
+					"A companion still in a G transfer temporarily rejects the actual G1 entry trigger");
+				room->m_Players.at(participantCount).TriggerMove.isActive = false;
+				CKoukuRaidChecks::Enter(room, transfers, prompts, 101u);
+				tests.Require(
+					run.State.ePhase == KOUKUSAYDON_RAID_PHASE::PREPARING && run.PlayerIds.size() == participantCount &&
+						run.strEntryTriggerSequenceId == "world.sequence.instance.circusfinale",
+					"G1 retries the same contact after the companion lands without leaving and re-entering");
+
+				const auto epoch = run.State.iRunEpoch;
+				CKoukuRaidChecks::Enter(room, transfers, prompts, 102u);
+				tests.Require(
+					run.State.iRunEpoch == epoch,
+					"A successful entry contact cannot start a second raid epoch");
+			}
+			else
+			{
+				room->m_GateProgress.iCurrentGate = 3u;
+				room->m_GateProgress.iClearedMask = 7u;
+				C2S_GATE_PROGRESS_PROPOSE proposal;
+				proposal.iRequestSequence = 1u;
+				proposal.eWorldId = WORLD_ID::KOUKUSAYDON_ARENA;
+				proposal.eKind = GATE_PROGRESS_KIND::ADVANCE;
+				room->Handle_GateProgressPropose(501u, proposal);
+				tests.Require(
+					run.State.iRunEpoch == 0u && room->m_GateProgress.Voters.size() == participantCount,
+					"The legacy Bingo UI waits for all party voters before resource admission");
+				C2S_GATE_PROGRESS_RESPOND response;
+				response.iRequestSequence = 1u;
+				response.iProposalId = room->m_GateProgress.iProposalId;
+				response.bAccepted = true;
+
+				for (unsigned id = 2u; id <= participantCount; ++id)
+				{
+					room->Handle_GateProgressRespond(500u + id, response);
+
+					if (id < participantCount)
+					{
+						tests.Require(run.State.iRunEpoch == 0u, "Partial Release UI approval cannot admit Bingo");
+					}
+				}
+
+				tests.Require(
+					run.State.ePhase == KOUKUSAYDON_RAID_PHASE::PREPARING && run.bGateVoteEntry &&
+						run.State.strGateId == "BINGO" && room->m_GateProgress.iCurrentGate == 3u &&
+						!room->Find_KoukuSaydonArenaBoss(
+							"boss.koukusaydon.bingo.saydon",
+							"BOSS_KOUKUSAYDON_BINGO_SAYDON"),
+					"Release Bingo UI admits the saved intro/Flow owner instead of an idle spawned boss");
+			}
+
+			if (run.State.ePhase != KOUKUSAYDON_RAID_PHASE::PREPARING)
+			{
+				continue;
+			}
+
+			auto ack = run.Request;
+			ack.eOperation = KOUKUSAYDON_RAID_OPERATION::READY;
+			ack.iExpectedRunEpoch = run.State.iRunEpoch;
+			ack.iRequestSequence += 1u;
+			string reason;
+			tests.Require(
+				room->Apply_KoukuRaidReadiness(501u, ack, reason),
+				"First participant pins the current Action/Sequence product");
+			room->m_iServerTick = 103u;
+			room->Update_KoukuRaid(103u);
+			tests.Require(
+				run.State.ePhase == KOUKUSAYDON_RAID_PHASE::PREPARING && run.State.iReadyMask == 1u,
+				"One ready client cannot start the party cinematic");
+
+			for (unsigned id = 2u; id <= participantCount; ++id)
+			{
+				tests.Require(
+					room->Apply_KoukuRaidReadiness(500u + id, ack, reason),
+					"Each participant pins the same Action/Sequence product");
+
+				if (id < participantCount)
+				{
+					room->Update_KoukuRaid(103u);
+					tests.Require(
+						run.State.ePhase == KOUKUSAYDON_RAID_PHASE::PREPARING,
+						"The complete two-to-four-client ready mask is required before a cinematic");
+				}
+			}
+
+			room->m_iServerTick = 104u;
+			room->Update_KoukuRaid(104u);
+			tests.Require(
+				run.State.ePhase == KOUKUSAYDON_RAID_PHASE::CINEMATIC &&
+					run.State.iReadyMask == (1u << participantCount) - 1u && !run.State.strSequencePatternId.empty(),
+				"All Release clients enter one authoritative cinematic after READY");
+
+			if (scenario == 1u)
+			{
+				room->m_iServerTick = run.State.iEndTick;
+				room->Update_KoukuRaid(room->m_iServerTick);
+				CKoukuRaidChecks::Finish_EntryIdle(tests, *room);
+				tests.Require(
+					run.State.ePhase == KOUKUSAYDON_RAID_PHASE::COMBAT && run.bEntryRunning &&
+						run.State.strGateId == "BINGO" && run.iTestEpoch != 0u,
+					"Bingo UI intro completion queues its first published independent entry after the idle delay");
+
+				const auto common = room->m_KoukuSaydonPatternTest.iCommonStartTick;
+				room->m_iServerTick = common;
+				room->Prepare_KoukuTestTick(common);
+
+				const auto* boss =
+					room->Find_KoukuSaydonArenaBoss("boss.koukusaydon.bingo.saydon", "BOSS_KOUKUSAYDON_BINGO_SAYDON");
+
+				tests.Require(
+					boss && !boss->strPatternId.empty() &&
+						room->m_KoukuSaydonPatternTest.ePhase == CGameRoom::KOUKUSAYDON_PATTERN_TEST_PHASE::ACTIVE,
+					"The real Bingo scheduler starts its first independent pattern at the common Server tick in Release");
+
+				if (participantCount == 4u)
+				{
+					CKoukuRaidChecks::Verify_BingoFlow(tests, *room, common, true);
+				}
+			}
+		}
+	}
+
+	// A standalone boss clear/restart must enter the same pinned Sequence owner as the entry collider.
+	// Resource preparation is transactional: neither the unanimous vote nor partial READY moves a player.
+	for (unsigned participantCount = 2u; participantCount <= 4u; ++participantCount)
+	{
+		for (unsigned transition = 0u; transition < 5u; ++transition)
+		{
+			for (const bool failPreparation : {false, true})
+			{
+				const bool advance = transition < 2u;
+				const uint8_t sourceGate = static_cast<uint8_t>(advance ? transition + 1u : transition - 1u);
+				const string sourceGateId = "GATE" + std::to_string(sourceGate);
+				const string targetGateId = "GATE" + std::to_string(advance ? sourceGate + 1u : sourceGate);
+				auto room = make_unique<CGameRoom>(WORLD_ID::KOUKUSAYDON_ARENA);
+				tests.Require(room->Is_Ready(), "Standalone gate transition loads the actual published world and raid");
+
+				if (!room->Is_Ready())
+				{
+					continue;
+				}
+
+				vector<shared_ptr<CClientSession>> sessions;
+
+				for (unsigned id = 1u; id <= participantCount; ++id)
+				{
+					auto& player = room->m_Players[id];
+					player.iPlayerId = id;
+					player.iSessionId = 500u + id;
+					player.iNetEntityId = 100u + id;
+					player.iCurrentHp = player.iMaximumHp = 100u;
+					player.eCharacterClass = CHARACTER_CLASS_ID::LANCE_MASTER;
+					player.isCombatReady = true;
+					player.fPositionX = 27.8f + .2f * id;
+					player.fPositionY = .45f;
+					player.fPositionZ = -67.7f;
+					room->m_PlayerIdBySessionId[player.iSessionId] = id;
+					room->m_PartyIdByPlayerId[id] = 77u;
+					room->m_PartyMembersByPartyId[77u].push_back(id);
+
+					auto connection = std::make_shared<CClientSession>(
+						player.iSessionId,
+						INVALID_SOCKET,
+						CClientSession::FRAME_HANDLER{},
+						CClientSession::CLOSED_HANDLER{});
+
+					connection->m_isSendRunning.store(true);
+					room->m_Sessions.emplace(player.iSessionId, connection);
+					sessions.push_back(std::move(connection));
+				}
+
+				const auto* source = catalog.Find_KoukuRaidGate(sourceGateId);
+				const auto* target = catalog.Find_KoukuRaidGate(targetGateId);
+				tests.Require(
+					source && target && !target->strIntroPatternId.empty(),
+					"Standalone gate transition resolves its authored source boss and destination intro");
+
+				if (!source || !target)
+				{
+					continue;
+				}
+
+				tests.Require(
+					room->Spawn_GatePlacement(source->strPrimaryBossPlacementId),
+					"Standalone transition begins with the actual previous gate boss");
+
+				auto boss = room->m_WorldEntities.begin();
+
+				for (; boss != room->m_WorldEntities.end(); ++boss)
+				{
+					const auto& entity = *boss;
+
+					if (entity.strPlacementId == source->strPrimaryBossPlacementId)
+					{
+						break;
+					}
+				}
+
+				if (boss == room->m_WorldEntities.end())
+				{
+					continue;
+				}
+
+				// The public Debug spawn path commits the actor, then records its gate.
+				room->Note_GatePlacementRaised(source->strPrimaryBossPlacementId);
+				tests.Require(
+					room->m_GateProgress.iCurrentGate == sourceGate &&
+						!(room->m_GateProgress.iClearedMask & (1u << (sourceGate - 1u))),
+					"Standalone source activation records its actual gate with no stale clear bit");
+
+				if (advance)
+				{
+					boss->iCurrentHp = 0u;
+					boss->eAction = SERVER_ENTITY_ACTION::DEAD;
+
+					const auto dead = *boss;
+					room->Notify_KoukuRaidBossDeath(dead, 100u);
+					room->Notify_GateBossDeath(dead);
+					tests.Require(
+						room->m_GateProgress.iCurrentGate == sourceGate &&
+							(room->m_GateProgress.iClearedMask & (1u << (sourceGate - 1u))) &&
+							!room->m_KoukuRaid.Is_Running(),
+						"Standalone G1/G2 defeat records the clear before the next-gate proposal");
+				}
+				else
+				{
+					auto& deadPlayer = room->m_Players.at(participantCount);
+					deadPlayer.iCurrentHp = 0u;
+					deadPlayer.eAction = PLAYER_ACTION_STATE::DEAD;
+				}
+
+				// An in-progress standalone G3 restart keeps its Mario cursor until every client is ready.
+				if (!advance && sourceGate == 3u)
+				{
+					room->m_KoukuMario.Set_NextEntryStage(3u);
+				}
+
+				const auto previousMarioStage = room->m_KoukuMario.Get_NextEntryStage();
+				const auto previousPlayers = room->m_Players;
+				const auto previousEntities = room->m_WorldEntities;
+				const auto previousGate = room->m_GateProgress.iCurrentGate;
+				const auto previousMask = room->m_GateProgress.iClearedMask;
+				const auto previousNextId = room->m_iNextNetEntityId;
+
+				room->m_iServerTick = 100u;
+				C2S_GATE_PROGRESS_PROPOSE proposal;
+				proposal.iRequestSequence = 1u;
+				proposal.eWorldId = WORLD_ID::KOUKUSAYDON_ARENA;
+				proposal.eKind = advance ? GATE_PROGRESS_KIND::ADVANCE : GATE_PROGRESS_KIND::RESTART;
+				room->Handle_GateProgressPropose(501u, proposal);
+				auto& run = room->m_KoukuRaid.Get_Run();
+				tests.Require(
+					run.State.iRunEpoch == 0u && room->m_GateProgress.Voters.size() == participantCount &&
+						CKoukuRaidChecks::Preserved(
+							room,
+							previousGate,
+							previousMask,
+							previousMarioStage,
+							previousNextId,
+							previousEntities,
+							previousPlayers),
+					"A standalone gate proposal preserves the complete party and boss until unanimous approval");
+				C2S_GATE_PROGRESS_RESPOND response;
+				response.iRequestSequence = 1u;
+				response.iProposalId = room->m_GateProgress.iProposalId;
+				response.bAccepted = true;
+
+				for (unsigned id = 2u; id <= participantCount; ++id)
+				{
+					room->Handle_GateProgressRespond(500u + id, response);
+
+					if (id < participantCount)
+					{
+						tests.Require(
+							run.State.iRunEpoch == 0u && CKoukuRaidChecks::Preserved(
+															 room,
+															 previousGate,
+															 previousMask,
+															 previousMarioStage,
+															 previousNextId,
+															 previousEntities,
+															 previousPlayers),
+							"Partial standalone gate approval neither moves players nor creates or removes bosses");
+					}
+				}
+
+				tests.Require(
+					run.State.ePhase == KOUKUSAYDON_RAID_PHASE::PREPARING && run.bGateVoteEntry &&
+						run.State.strGateId == targetGateId &&
+						CKoukuRaidChecks::Preserved(
+							room,
+							previousGate,
+							previousMask,
+							previousMarioStage,
+							previousNextId,
+							previousEntities,
+							previousPlayers),
+					"Unanimous standalone advance or restart prepares the destination Sequence while preserving the old world");
+
+				if (run.State.ePhase != KOUKUSAYDON_RAID_PHASE::PREPARING)
+				{
+					continue;
+				}
+
+				auto ack = run.Request;
+				ack.eOperation = KOUKUSAYDON_RAID_OPERATION::READY;
+				ack.iExpectedRunEpoch = run.State.iRunEpoch;
+				++ack.iRequestSequence;
+				string reason;
+
+				for (unsigned id = 1u; id < participantCount; ++id)
+				{
+					tests.Require(
+						room->Apply_KoukuRaidReadiness(500u + id, ack, reason),
+						"Standalone gate participant acknowledges its exact published resource pin");
+					room->m_iServerTick = 101u;
+					room->Update_KoukuRaid(101u);
+					tests.Require(
+						run.State.ePhase == KOUKUSAYDON_RAID_PHASE::PREPARING && CKoukuRaidChecks::Preserved(
+																					 room,
+																					 previousGate,
+																					 previousMask,
+																					 previousMarioStage,
+																					 previousNextId,
+																					 previousEntities,
+																					 previousPlayers),
+						"Partial standalone gate READY preserves positions, HP, dead members and exact boss identities");
+				}
+
+				if (failPreparation)
+				{
+					ack.eOperation = KOUKUSAYDON_RAID_OPERATION::FAILED;
+					ack.strReason = "contract: destination preparation failed";
+					tests.Require(
+						room->Apply_KoukuRaidReadiness(500u + participantCount, ack, reason) &&
+							run.State.ePhase == KOUKUSAYDON_RAID_PHASE::ABORTED &&
+							CKoukuRaidChecks::Preserved(
+								room,
+								previousGate,
+								previousMask,
+								previousMarioStage,
+								previousNextId,
+								previousEntities,
+								previousPlayers) &&
+							run.State.strReason.find(ack.strReason) != string::npos,
+						"A failed destination client preserves the previous gate, clear mask, player state and boss scene");
+					room->m_iServerTick = 102u;
+					room->Update_KoukuRaid(102u);
+					tests.Require(
+						CKoukuRaidChecks::Preserved(
+							room,
+							previousGate,
+							previousMask,
+							previousMarioStage,
+							previousNextId,
+							previousEntities,
+							previousPlayers),
+						"Aborted standalone preparation does not perform deferred teleport or spawn");
+					continue;
+				}
+
+				tests.Require(
+					room->Apply_KoukuRaidReadiness(500u + participantCount, ack, reason) && CKoukuRaidChecks::Preserved(
+																								room,
+																								previousGate,
+																								previousMask,
+																								previousMarioStage,
+																								previousNextId,
+																								previousEntities,
+																								previousPlayers),
+					"Final READY only records readiness until the authoritative transition tick");
+				room->m_iServerTick = 102u;
+				room->Update_KoukuRaid(102u);
+				tests.Require(
+					run.State.ePhase == KOUKUSAYDON_RAID_PHASE::CINEMATIC && run.State.strGateId == targetGateId &&
+						run.State.strSequencePatternId == target->strIntroPatternId && !run.bEntryRunning &&
+						run.State.iReadyMask == (1u << participantCount) - 1u,
+					"Standalone G1/G2 advance and G1/G2/G3 restart begin the published intro before combat");
+
+				if (!advance && sourceGate == 3u)
+				{
+					tests.Require(
+						room->m_KoukuMario.Get_NextEntryStage() == 1u,
+						"G3 restart resets its prior Mario cursor only after all READY commit the cinematic");
+				}
+
+				for (const auto& [id, old] : previousPlayers)
+				{
+					const auto& player = room->m_Players.at(id);
+					tests.Require(
+						player.fPositionX == old.fPositionX && player.fPositionY == old.fPositionY &&
+							player.fPositionZ == old.fPositionZ,
+						"The first cinematic tick cannot use the legacy direct combat teleport");
+				}
+			}
+		}
+	}
+
+	for (unsigned count = 1; count <= 4; ++count)
+	{
+		BOSS_PATTERN_DEFINITION pattern;
+		pattern.strPatternId = "dice.contract";
+		BOSS_PATTERN_LOGIC_WINDOW window;
+		window.strWindowId = "dice.bind";
+		window.eKind = BOSS_PATTERN_LOGIC_KIND::CARD_DICE_BIND;
+		window.iStartMs = 1000u;
+		window.iDurationMs = 2000u;
+		pattern.LogicWindows.push_back(window);
+		SERVER_WORLD_ENTITY boss;
+		boss.iNetEntityId = 90u;
+		boss.iPatternSequence = 7u;
+		boss.strPatternId = pattern.strPatternId;
+		boss.iCurrentHp = 100u;
+		map<PLAYER_ID, SERVER_PLAYER> players;
+
+		for (unsigned id = 1; id <= count; ++id)
+		{
+			auto& player = players[id];
+			player.iPlayerId = id;
+			player.iNetEntityId = id + 100u;
+			player.iCurrentHp = player.iMaximumHp = 100u;
+			player.isCombatReady = true;
+		}
+
+		KOUKUSAYDON_LOGIC_LEDGER ledger;
+		CKoukuSaydonLogicRuntime::Build(pattern, boss, 100u, ledger);
+		vector<DAMAGE_EVENT> damage;
+		KOUKUSAYDON_LOGIC_OUTPUT output;
+
+		CKoukuRaidChecks::Update3(boss, pattern, ledger, players, catalog, damage, output, 129u);
+		tests.Require(CKoukuRaidChecks::Bound2(players) == 0, "Dice bind does not begin before its authored window");
+		CKoukuRaidChecks::Update3(boss, pattern, ledger, players, catalog, damage, output, 130u);
+		tests.Require(
+			CKoukuRaidChecks::Bound2(players) == count - 1u &&
+				ledger.Windows.front().iFreePlayerNetEntityId != INVALID_NET_ENTITY_ID,
+			"Dice selects exactly one free player for one to four participants");
+
+		const auto target = boss.iTargetEntityId;
+		CKoukuRaidChecks::Update3(boss, pattern, ledger, players, catalog, damage, output, 170u);
+		tests.Require(
+			boss.iTargetEntityId == target && CKoukuRaidChecks::Bound2(players) == count - 1u,
+			"Dice keeps the same free target for the complete bind lifetime");
+		CKoukuRaidChecks::Update3(boss, pattern, ledger, players, catalog, damage, output, 190u);
+		tests.Require(
+			CKoukuRaidChecks::Bound2(players) == 0,
+			"Dice releases every owned bind at the authored end tick");
+		CKoukuSaydonLogicRuntime::Build(pattern, boss, 200u, ledger);
+		CKoukuRaidChecks::Update3(boss, pattern, ledger, players, catalog, damage, output, 230u);
+		auto& foreign = players.begin()->second;
+		foreign.bPatternBound = true;
+		foreign.iPatternBindOwnerNetEntityId = 999u;
+		CKoukuSaydonLogicRuntime::Discard(ledger, players, &boss);
+		tests.Require(
+			CKoukuRaidChecks::Bound2(players) == 1 && foreign.iPatternBindOwnerNetEntityId == 999u,
+			"Dice cancellation releases its own binds and preserves a foreign owner");
+	}
+
+	// Exercise the production phase-2 placement and return-pin helper against the published cage anchor.
+	for (unsigned count = 1u; count <= 4u; ++count)
+	{
+		auto room = make_unique<CGameRoom>(WORLD_ID::KOUKUSAYDON_ARENA);
+		tests.Require(room->Is_Ready(), "Legacy G3 clear fixture loads the published raid admission");
+
+		if (!room->Is_Ready())
+		{
+			continue;
+		}
+
+		vector<shared_ptr<CClientSession>> sessions;
+
+		for (unsigned id = 1u; id <= count; ++id)
+		{
+			auto& player = room->m_Players[id];
+			player.iPlayerId = id;
+			player.iSessionId = 500u + id;
+			player.iNetEntityId = 100u + id;
+			player.iCurrentHp = player.iMaximumHp = 100u;
+			player.strNickName = "Encore-" + std::to_string(id);
+			player.eCharacterClass = CHARACTER_CLASS_ID::LANCE_MASTER;
+			player.isCombatReady = true;
+			player.fPositionX = -2.45f;
+			player.fPositionY = 1.32f;
+			player.fPositionZ = 945.17f;
+			room->m_PlayerIdBySessionId[player.iSessionId] = id;
+
+			auto connection = std::make_shared<CClientSession>(
+				player.iSessionId,
+				INVALID_SOCKET,
+				CClientSession::FRAME_HANDLER{},
+				CClientSession::CLOSED_HANDLER{});
+
+			connection->m_isSendRunning.store(true);
+			room->m_Sessions.emplace(player.iSessionId, connection);
+			sessions.push_back(std::move(connection));
+		}
+
+		tests.Require(
+			room->Spawn_GatePlacement("boss.koukusaydon.g3.saydon"),
+			"F1 and legacy in-game Gate 3 use the authored primary boss placement");
+
+		auto boss = room->m_WorldEntities.begin();
+
+		for (; boss != room->m_WorldEntities.end(); ++boss)
+		{
+			const auto& e = *boss;
+
+			if (e.strPlacementId == "boss.koukusaydon.g3.saydon")
+			{
+				break;
+			}
+		}
+
+		if (boss == room->m_WorldEntities.end())
+		{
+			continue;
+		}
+
+		auto dead = *boss;
+		dead.iCurrentHp = 0u;
+		dead.eAction = SERVER_ENTITY_ACTION::DEAD;
+		room->m_iServerTick = 100u;
+		// A prior manual vote and a dead member must not bypass or block the clear's resource admission.
+		room->m_GateProgress.iProposalId = 999u;
+		room->m_GateProgress.Voters = {1u};
+
+		if (count > 1u)
+		{
+			room->m_Players.at(count).iCurrentHp = 0u;
+			room->m_Players.at(count).eAction = PLAYER_ACTION_STATE::DEAD;
+		}
+
+		room->Notify_KoukuRaidBossDeath(dead, 100u);
+		room->Notify_GateBossDeath(dead);
+		auto& run = room->m_KoukuRaid.Get_Run();
+		tests.Require(
+			run.State.ePhase == KOUKUSAYDON_RAID_PHASE::PREPARING && run.bClearedBossPreparation &&
+				room->m_KoukuRaid.Is_InputBlocked() && run.iGate3ClearTick == 100u &&
+				!room->m_GateProgress.iProposalId && (room->m_GateProgress.iClearedMask & 4u),
+			"A standalone G3 kill admits one pinned run, cancels an old vote and shows false clear while resources prepare");
+
+		if (!run.bClearedBossPreparation)
+		{
+			std::cout << "[LEGACY ADMISSION] " << room->m_strStatus << '\n';
+			continue;
+		}
+
+		const auto epoch = run.State.iRunEpoch;
+		room->Notify_KoukuRaidBossDeath(dead, 101u);
+		tests.Require(
+			run.State.iRunEpoch == epoch && run.iGate3ClearTick == 100u,
+			"Duplicate G3 death cannot create a new epoch or restart the five-second clock");
+		CPacketWriter preparationWire;
+		tests.Require(
+			Write_Message(preparationWire, run.State),
+			"Legacy clear PREPARING uses the existing Shared packet schema");
+		room->m_WorldEntities.erase(boss);
+		C2S_GATE_PROGRESS_PROPOSE bypass;
+		bypass.iRequestSequence = 90u;
+		bypass.eWorldId = WORLD_ID::KOUKUSAYDON_ARENA;
+		bypass.eKind = GATE_PROGRESS_KIND::ADVANCE;
+		room->Handle_GateProgressPropose(501u, bypass);
+		tests.Require(
+			!room->m_GateProgress.iProposalId && !room->Enter_KoukuRaidCombat(4u, room->m_iServerTick),
+			"Manual advance and direct Bingo entry cannot bypass a standalone clear's resource preparation");
+
+		// Exercise timer-first while the shared bounded resource preparation is pending.
+		const auto readyTick = count % 2u ? 120u : 390u;
+		room->m_iServerTick = readyTick;
+		room->Update_KoukuRaid(readyTick);
+		tests.Require(
+			run.State.ePhase == KOUKUSAYDON_RAID_PHASE::PREPARING,
+			"Five seconds alone never starts unprepared Encore resources");
+
+		auto ack = run.Request;
+		ack.eOperation = KOUKUSAYDON_RAID_OPERATION::READY;
+		ack.iExpectedRunEpoch = epoch;
+		ack.iRequestSequence += 1u;
+
+		for (unsigned id = 1u; id <= count; ++id)
+		{
+			string reason;
+			tests.Require(
+				room->Apply_KoukuRaidReadiness(500u + id, ack, reason),
+				"Each legacy clear participant acknowledges the exact resource generation");
+
+			if (id < count)
+			{
+				room->Update_KoukuRaid(readyTick);
+				tests.Require(
+					run.State.ePhase == KOUKUSAYDON_RAID_PHASE::PREPARING,
+					"Partial READY cannot start standalone Encore");
+			}
+		}
+
+		room->Update_KoukuRaid(readyTick);
+		tests.Require(
+			run.State.ePhase == KOUKUSAYDON_RAID_PHASE::WAIT_GATE && run.State.iEndTick == 250u,
+			"Prepared legacy clear preserves the original death plus five-second deadline");
+
+		if (readyTick < 250u)
+		{
+			room->Update_KoukuRaid(249u);
+			tests.Require(
+				run.State.ePhase == KOUKUSAYDON_RAID_PHASE::WAIT_GATE,
+				"Fast resource preparation still waits the complete five-second clear beat");
+		}
+
+		room->m_iServerTick = (std::max)(250u, readyTick + 1u);
+		room->Update_KoukuRaid(room->m_iServerTick);
+		tests.Require(
+			run.State.ePhase == KOUKUSAYDON_RAID_PHASE::CINEMATIC && run.State.strGateId == "BINGO" &&
+				run.State.strSequencePatternId == run.pCatalog->Find_KoukuRaidGate("BINGO")->strIntroPatternId,
+			"Both ready-first and timer-first races converge to the same pinned Encore cinematic");
+
+		const auto start = run.State.iStartTick;
+		room->Update_KoukuRaid(room->m_iServerTick);
+		tests.Require(run.State.iStartTick == start, "Repeated safe ticks do not restart Encore playback");
+
+		const auto encoreEndTick = run.State.iEndTick;
+		room->m_iServerTick = encoreEndTick - 2u;
+		room->Tick(1.f / 30.f);
+		tests.Require(
+			room->m_iServerTick == encoreEndTick - 1u && run.State.ePhase == KOUKUSAYDON_RAID_PHASE::CINEMATIC,
+			"The real room tick retains Encore until its authored final tick");
+		room->Tick(1.f / 30.f);
+
+		tests.Require(
+			room->m_iServerTick == encoreEndTick && run.State.iStartTick == encoreEndTick &&
+				run.State.ePhase == KOUKUSAYDON_RAID_PHASE::COMBAT && run.State.strGateId == "BINGO" &&
+				CKoukuRaidChecks::Check_Players5(room->m_Players.begin(), room->m_Players.end()),
+			"Standalone Encore completion enters normal Bingo authority on the active tick and revives its pinned participants");
+
+		if (run.State.ePhase != KOUKUSAYDON_RAID_PHASE::COMBAT || run.State.strGateId != "BINGO")
+		{
+			continue;
+		}
+
+		const auto* bingo = run.pCatalog->Find_KoukuRaidGate("BINGO");
+		string patternStatus;
+		const auto* firstPattern = bingo && !bingo->Entries.empty() && !bingo->Entries.front().bBundle
+									   ? CKoukuSaydonBrain::Find_AnimationOnlyPattern(
+											 *run.pCatalog,
+											 bingo->Entries.front().strTargetId,
+											 patternStatus)
+									   : nullptr;
+		const auto* nextPattern = bingo && bingo->Entries.size() > 1u && !bingo->Entries[1u].bBundle
+									  ? CKoukuSaydonBrain::Find_AnimationOnlyPattern(
+											*run.pCatalog,
+											bingo->Entries[1u].strTargetId,
+											patternStatus)
+									  : nullptr;
+
+		tests.Require(
+			firstPattern && !firstPattern->Stages.empty() && nextPattern && nextPattern->Stages.size() > 1u,
+			"Standalone Bingo pins its actual opening and following authored patterns with playable stages");
+
+		if (!firstPattern || firstPattern->Stages.empty() || !nextPattern || nextPattern->Stages.size() < 2u)
+		{
+			continue;
+		}
+
+		const auto bingoBossId = run.iPrimaryBossId;
+		const auto firstEntryTick = encoreEndTick + 90u;
+		tests.Require(
+			run.iNextEntryTick == firstEntryTick && !run.bEntryRunning && run.State.strFlowEntryId.empty(),
+			"Standalone Bingo schedules the common 90-tick entry idle before its first authored flow");
+
+		// Isolate scheduler progression from ordinary contact damage; keep every production tick and board timer.
+		for (auto& [id, player] : room->m_Players)
+		{
+			player.iInvulnerableEndTick = firstEntryTick + 600u;
+		}
+
+		bool idleHeld = true;
+
+		for (unsigned step = 1u; step < 90u; ++step)
+		{
+			room->Tick(1.f / 30.f);
+
+			const auto* activeBoss =
+				room->Find_KoukuSaydonArenaBoss("boss.koukusaydon.bingo.saydon", "BOSS_KOUKUSAYDON_BINGO_SAYDON");
+
+			idleHeld = idleHeld && room->m_iServerTick == encoreEndTick + step &&
+					   run.State.ePhase == KOUKUSAYDON_RAID_PHASE::COMBAT && !run.bEntryRunning &&
+					   run.State.strFlowEntryId.empty() && activeBoss && activeBoss->iNetEntityId == bingoBossId &&
+					   activeBoss->iCurrentHp && activeBoss->strPatternId.empty();
+		}
+
+		tests.Require(
+			idleHeld,
+			"One to four resurrected participants remain in Bingo entry idle for all 89 preceding real ticks");
+
+		const auto boardBefore = room->m_KoukuBingo.Duration;
+		const auto boardEpoch = room->m_KoukuBingo.iBoardEpoch;
+		tests.Require(
+			boardBefore.iOwnerId == bingoBossId && boardBefore.bEncounterOwned && !boardBefore.iEndTick &&
+				boardEpoch == epoch && boardBefore.iNextBombTick > firstEntryTick &&
+				boardBefore.iNextHammerTick > firstEntryTick,
+			"The actual Bingo board duration belongs to the raid boss and arms persistent bomb and hammer timers during entry idle");
+		room->Tick(1.f / 30.f);
+		tests.Require(
+			room->m_iServerTick == firstEntryTick && run.bEntryRunning &&
+				run.State.strFlowEntryId == bingo->Entries.front().strEntryId && run.State.iFlowEntryIndex == 0u &&
+				room->m_KoukuSaydonPatternTest.Request.strPatternId == firstPattern->strPatternId,
+			"The 90th real tick queues the first authored Bingo flow instead of leaving an idle combat shell");
+		room->Tick(1.f / 30.f);
+
+		const auto* playing =
+			room->Find_KoukuSaydonArenaBoss("boss.koukusaydon.bingo.saydon", "BOSS_KOUKUSAYDON_BINGO_SAYDON");
+		const bool openingPlaying =
+			playing && playing->iNetEntityId == bingoBossId && playing->iCurrentHp &&
+			playing->strPatternId == firstPattern->strPatternId && playing->iPatternSequence &&
+			playing->iPatternStageIndex == 0u && playing->strActionId == firstPattern->Stages.front().strActionId &&
+			playing->iPatternStageDurationMs == firstPattern->Stages.front().iDurationMs &&
+			playing->iPatternStageFirstEvaluationTick == firstEntryTick &&
+			playing->iPatternStartTick == firstEntryTick &&
+			room->m_KoukuSaydonPatternTest.iCommonStartTick == firstEntryTick &&
+			!room->m_KoukuSaydonPatternTest.Members.empty() &&
+			room->m_KoukuSaydonPatternTest.Members.front().LogicLedger.iPatternStartTick == firstEntryTick;
+
+		tests.Require(
+			openingPlaying,
+			"The next real room tick starts the exact Bingo opening boss pattern and authored action stage");
+
+		const auto openingSequence = playing ? playing->iPatternSequence : 0u;
+		bool nextPlaying = false, nextStagePlaying = false, boardPreserved = true;
+
+		// The published board opener is 34ms; 180 ticks cover it and the following pattern's first stage.
+		for (unsigned step = 0u; step < 180u && !nextStagePlaying; ++step)
+		{
+			room->Tick(1.f / 30.f);
+			playing = room->Find_KoukuSaydonArenaBoss("boss.koukusaydon.bingo.saydon", "BOSS_KOUKUSAYDON_BINGO_SAYDON");
+
+			const auto& board = room->m_KoukuBingo.Duration;
+			boardPreserved = boardPreserved && board.iOwnerId == bingoBossId && board.bEncounterOwned &&
+							 !board.iEndTick && room->m_KoukuBingo.iBoardEpoch == boardEpoch &&
+							 board.iNextBombTick == boardBefore.iNextBombTick &&
+							 board.iNextHammerTick == boardBefore.iNextHammerTick;
+
+			if (run.State.ePhase != KOUKUSAYDON_RAID_PHASE::COMBAT || !playing || !playing->iCurrentHp)
+			{
+				break;
+			}
+
+			if (playing->strPatternId != nextPattern->strPatternId)
+			{
+				continue;
+			}
+
+			nextPlaying = run.bEntryRunning && run.State.iFlowEntryIndex == 1u &&
+						  run.State.strFlowEntryId == bingo->Entries[1u].strEntryId &&
+						  playing->iNetEntityId == bingoBossId && playing->iPatternSequence > openingSequence;
+			nextStagePlaying = nextPlaying && playing->iPatternStageIndex == 1u &&
+							   playing->strActionId == nextPattern->Stages[1u].strActionId &&
+							   playing->iPatternStageDurationMs == nextPattern->Stages[1u].iDurationMs &&
+							   playing->iPatternStageFirstEvaluationTick == room->m_iServerTick;
+		}
+
+		tests.Require(
+			nextPlaying && nextStagePlaying,
+			"Real ticks complete the Bingo board opener, enter the next saved flow and advance its actual boss animation stage");
+		tests.Require(
+			boardPreserved && run.State.iRunEpoch == epoch,
+			"Bingo flow and stage changes preserve the same encounter-owned board and its original bomb/hammer schedule");
+
+		if (!openingPlaying || !nextStagePlaying || !boardPreserved)
+		{
+			std::cout << "[LEGACY BINGO PLAY] players=" << count << " tick=" << room->m_iServerTick
+					  << " flow=" << run.State.strFlowEntryId
+					  << " pattern=" << (playing ? playing->strPatternId : "missing")
+					  << " reason=" << run.State.strReason << " status=" << room->m_strStatus << '\n';
+		}
+
+		// Kill the actual owner on the real fixed tick in both pinned and standalone F1 paths.
+
+		CKoukuRaidChecks::Verify_Ending(room, tests, sessions, count, run, false);
+		CKoukuRaidChecks::Verify_Ending(room, tests, sessions, count, run, true);
+	}
+
+	for (unsigned count = 1; count <= 4; ++count)
+	{
+		auto room = make_unique<CGameRoom>(WORLD_ID::KOUKUSAYDON_ARENA);
+		tests.Require(room->Is_Ready(), "Mario formation loads actual Gate 3 navigation");
+
+		if (!room->Is_Ready())
+		{
+			continue;
+		}
+
+		auto& test = room->m_KoukuSaydonPatternTest;
+		test.ePhase = CGameRoom::KOUKUSAYDON_PATTERN_TEST_PHASE::ACTIVE;
+		test.pProductGeneration = room->m_GameplayCatalog.Get_ActiveGeneration();
+		test.PinnedGameplayRevision = room->m_GameplayCatalog.Get_ActiveRevision();
+		test.iPinnedSourceRevision = CKoukuSaydonBrain::Resolve_ProductSourceRevision(*test.pProductGeneration);
+		string status;
+		const auto* phase =
+			CKoukuSaydonBrain::Find_AnimationOnlyPattern(*test.pProductGeneration, "KOUKUSAYDON_G1_PATTERN_33", status);
+		const BOSS_PATTERN_MECHANIC_TRIGGER* formation = nullptr;
+
+		if (phase)
+		{
+			for (const auto& trigger : phase->MechanicTriggers)
+			{
+				if (trigger.eKind == BOSS_PATTERN_MECHANIC_TRIGGER_KIND::MARIO_PHASE2_PLAYERS)
+				{
+					formation = &trigger;
+				}
+			}
+		}
+
+		SERVER_NAV_POINT cageGround{};
+		tests.Require(
+			formation && std::isfinite(formation->fTeleportY) &&
+				room->m_ServerNavigation.Sample_Position(formation->fTeleportX, formation->fTeleportZ, cageGround) &&
+				std::abs(cageGround.y - formation->fTeleportY) <= 1.f,
+			"Phase 2 resolves the published typed Iron Maiden anchor on valid navigation for formation and return");
+
+		if (!formation)
+		{
+			continue;
+		}
+
+		SERVER_WORLD_ENTITY boss;
+		boss.iNetEntityId = 90u;
+		boss.iPatternSequence = 7u;
+		boss.iPatternStartTick = 100u;
+		boss.strPatternId = phase->strPatternId;
+		boss.iCurrentHp = 10000u;
+		unsigned durationMs = 0u;
+
+		for (const auto& stage : phase->Stages)
+		{
+			durationMs += stage.iDurationMs;
+		}
+
+		const auto deadline = CKoukuSaydonLogicRuntime::Add_Ticks(
+			boss.iPatternStartTick,
+			CKoukuSaydonLogicRuntime::Ticks_FromMs(durationMs));
+		bool nonFirstCaptive = false;
+
+		for (unsigned seed = 1u; seed <= (count >= 3u ? 16u : 1u); ++seed)
+		{
+			room->m_Players.clear();
+			room->m_KoukuMario.Seed_Layout(seed);
+
+			for (unsigned id = 1; id <= count; ++id)
+			{
+				auto& player = room->m_Players[id];
+				player.iPlayerId = id;
+				player.iNetEntityId = 100u + id;
+				player.iCurrentHp = player.iMaximumHp = 100u;
+				player.isCombatReady = true;
+				player.fPositionX = 20.f + id;
+				player.fPositionY = 1.32f;
+				player.fPositionZ = 950.f;
+
+				if (count >= 2u && id == count)
+				{
+					player.iMarioStage = 1u;
+				}
+			}
+
+			tests.Require(
+				room->Commit_KoukuMarioPhasePlayers(boss, *formation, 130u),
+				"The authored Mario phase-2 formation commits for one to four participants");
+			unsigned bound = 0u;
+			vector<float> positions;
+
+			for (const auto& [id, player] : room->m_Players)
+			{
+				if (player.iMarioStage)
+				{
+					SERVER_NAV_POINT landing;
+					tests.Require(
+						player.fPositionX == 20.f + id && player.fPositionZ == 950.f && player.MarioReturnPosition &&
+							room->Resolve_MarioReturnDestination(player, landing) &&
+							std::abs(landing.x - formation->fTeleportX) < .01f &&
+							std::abs(landing.z - formation->fTeleportZ) < .01f,
+						"The Mario entrant stays in its lane and pins a navigation-valid return to the same cage anchor");
+
+					auto restored = player;
+					restored.Clear_MarioControl(true);
+					tests.Require(
+						restored.MarioReturnPosition && room->Resolve_MarioReturnDestination(restored, landing) &&
+							std::abs(landing.x - formation->fTeleportX) < .01f &&
+							std::abs(landing.z - formation->fTeleportZ) < .01f,
+						"Terminal form restoration preserves the same phase-2 return point");
+					continue;
+				}
+
+				positions.push_back(player.fPositionX);
+				tests.Require(
+					std::abs(player.fPositionZ - formation->fTeleportZ) < .01f,
+					"Each non-entrant uses the authored Iron Maiden row");
+
+				if (!player.bPatternBound)
+				{
+					continue;
+				}
+
+				++bound;
+				nonFirstCaptive = nonFirstCaptive || id != 1u;
+				tests.Require(
+					std::abs(player.fPositionX - formation->fTeleportX) < .01f &&
+						std::abs(player.fPatternBindRestoreX - formation->fTeleportX) < .01f &&
+						std::abs(player.fPatternBindRestoreZ - formation->fTeleportZ) < .01f &&
+						player.iPatternBindOwnerNetEntityId == boss.iNetEntityId &&
+						player.iPatternBindSequence == boss.iPatternSequence && player.iPatternBindEndTick == deadline,
+					"The randomly chosen captive owns slot zero at the cage until the phase deadline");
+			}
+
+			std::sort(positions.begin(), positions.end());
+
+			for (unsigned slot = 0; slot < positions.size(); ++slot)
+			{
+				tests.Require(
+					std::abs(positions[slot] - (formation->fTeleportX + 1.25f * slot)) < .01f,
+					"Other non-entrants retain distinct 1.25-metre offsets after the captive swap");
+			}
+
+			tests.Require(
+				bound == (count >= 3u ? 1u : 0u),
+				"Solo and duo formations have no captive; three or four participants bind one non-entrant");
+
+			if (count >= 3u && seed == 1u)
+			{
+				room->m_WorldEntities.push_back(boss);
+				room->m_iServerTick = 130u;
+				room->Update_Players(1.f / 30.f);
+				room->m_iServerTick = 131u;
+				room->Update_Players(1.f / 30.f);
+
+				auto captive = room->m_Players.begin();
+
+				for (; captive != room->m_Players.end(); ++captive)
+				{
+					const auto& row = *captive;
+
+					if (row.second.bPatternBound)
+					{
+						break;
+					}
+				}
+
+				tests.Require(
+					captive != room->m_Players.end() && captive->second.isCombatReady &&
+						captive->second.bPatternBindRestoreCombatReady && !captive->second.hasMoveGoal,
+					"Actual room ticks keep Iron Maiden input locked while retaining authoritative damage eligibility");
+
+				if (captive != room->m_Players.end())
+				{
+					auto victim = captive->second;
+					BOSS_PATTERN_LOGIC_RESULT death{};
+					death.eKind = BOSS_PATTERN_LOGIC_RESULT_KIND::INSTANT_DEATH;
+					vector<DAMAGE_EVENT> damage;
+					CKoukuSaydonLogicRuntime::Apply_Result(victim, death, boss, catalog, nullptr, 132u, damage);
+					tests.Require(
+						victim.iCurrentHp == 0u && victim.eAction == PLAYER_ACTION_STATE::DEAD && !damage.empty(),
+						"The same Server instant-death result kills an Iron Maiden captive after real player updates");
+				}
+
+				room->m_WorldEntities.pop_back();
+			}
+		}
+
+		if (count >= 3u)
+		{
+			tests.Require(
+				nonFirstCaptive,
+				"Formation regression exercises a random captive other than the first player");
+		}
+
+		// Admit the next formation explicitly so this tests its blocked destination path.
+		for (auto& [id, player] : room->m_Players)
+		{
+			if (player.iCurrentHp && !player.iMarioStage)
+			{
+				player.isCombatReady = true;
+			}
+		}
+
+		const auto saved = room->m_Players;
+		auto blocked = *formation;
+		blocked.fTeleportX = 1000000.f;
+		tests.Require(
+			!room->Commit_KoukuMarioPhasePlayers(boss, blocked, 131u),
+			"An invalid cage destination rejects the formation");
+
+		for (const auto& [id, player] : room->m_Players)
+		{
+			const auto& prior = saved.at(id);
+			tests.Require(
+				player.fPositionX == prior.fPositionX && player.fPositionY == prior.fPositionY &&
+					player.fPositionZ == prior.fPositionZ && player.bPatternBound == prior.bPatternBound &&
+					player.MarioReturnPosition == prior.MarioReturnPosition,
+				"Rejected formation preserves every participant's position, binding and return pin");
+		}
+	}
+
+	const bool raidPublished = catalog.Find_KoukuRaidGate("GATE1") && catalog.Find_KoukuRaidGate("GATE2") &&
+							   catalog.Find_KoukuRaidGate("GATE3");
+
+	tests.Require(raidPublished, "All three gate flows and sequence clocks are published");
+
+	if (!raidPublished)
+	{
+		return;
+	}
+#ifdef _DEBUG
+	for (unsigned failure = 0u; failure < 4u; ++failure)
+	{
+		auto room = make_unique<CGameRoom>(WORLD_ID::KOUKUSAYDON_ARENA);
+
+		if (!room->Is_Ready())
+		{
+			continue;
+		}
+
+		auto connection = std::make_shared<CClientSession>(
+			501u,
+			INVALID_SOCKET,
+			CClientSession::FRAME_HANDLER{},
+			CClientSession::CLOSED_HANDLER{});
+
+		connection->m_isSendRunning.store(true);
+		room->m_Sessions.emplace(501u, connection);
+		auto& player = room->m_Players[1u];
+		player.iPlayerId = 1u;
+		player.iSessionId = 501u;
+		player.iNetEntityId = 101u;
+		player.iCurrentHp = player.iMaximumHp = 100u;
+		player.isCombatReady = true;
+		player.fPositionX = 9.f;
+		player.fPositionZ = -61.f;
+		player.bPatternBound = true;
+		room->m_PlayerIdBySessionId[501u] = 1u;
+		SERVER_WORLD_ENTITY existing;
+		const auto* placement = room->Find_Placement("boss.koukusaydon.g1.saydon");
+
+		if (placement && room->Build_WorldEntity(*placement, 987u, existing))
+		{
+			room->m_WorldEntities.push_back(std::move(existing));
+		}
+
+		const auto beforeEntities = room->m_WorldEntities.size();
+		C2S_DEBUG_KOUKUSAYDON_RAID_REQUEST request;
+		request.iRequestSequence = 1u;
+		request.eWorldId = WORLD_ID::KOUKUSAYDON_ARENA;
+		request.strStartGateId = "GATE1";
+		request.ExpectedGameplayRevision = room->m_GameplayCatalog.Get_ActiveRevision();
+		request.iActionSourceRevision =
+			CKoukuSaydonBrain::Resolve_ProductSourceRevision(room->m_GameplayCatalog.Active());
+		request.iSequenceSourceRevision =
+			room->m_GameplayCatalog.Active().Find_KoukuRaidGate("GATE1")->iSequenceRevision;
+		room->m_iServerTick = 20u;
+		room->Handle_KoukuRaidRequest(501u, request);
+		tests.Require(
+			room->m_KoukuRaid.Get_Run().State.ePhase == KOUKUSAYDON_RAID_PHASE::PREPARING,
+			"Abort fixture enters preparation through START");
+		request.iRequestSequence = 2u;
+		request.iExpectedRunEpoch = room->m_KoukuRaid.Get_Run().State.iRunEpoch;
+
+		if (failure == 0u)
+		{
+			request.eOperation = KOUKUSAYDON_RAID_OPERATION::FAILED;
+			request.strReason = "Sequence revision unavailable";
+			room->Handle_KoukuRaidRequest(501u, request);
+		}
+		else if (failure == 1u)
+		{
+			room->m_iServerTick = 320u;
+			room->Update_KoukuRaid(320u);
+			tests.Require(
+				room->m_KoukuRaid.Get_Run().State.ePhase == KOUKUSAYDON_RAID_PHASE::PREPARING &&
+					!room->m_KoukuRaid.Get_Run().State.iReadyMask && !room->m_KoukuRaid.Get_Run().State.iStartTick &&
+					room->m_WorldEntities.size() == beforeEntities && player.fPositionX == 9.f,
+				"Debug resource loading may exceed ten seconds without partially starting actors or the cinematic");
+			room->m_iServerTick = room->m_KoukuRaid.Get_Run().State.iEndTick;
+			room->Update_KoukuRaid(room->m_iServerTick);
+		}
+		else if (failure == 2u)
+		{
+			request.eOperation = KOUKUSAYDON_RAID_OPERATION::STOP;
+			room->Handle_KoukuRaidRequest(501u, request);
+		}
+		else
+		{
+			room->m_PlayerIdBySessionId.erase(501u);
+			room->Update_KoukuRaid(21u);
+		}
+
+		tests.Require(
+			room->m_KoukuRaid.Get_Run().State.ePhase == KOUKUSAYDON_RAID_PHASE::ABORTED &&
+				room->m_WorldEntities.size() == beforeEntities && player.fPositionX == 9.f &&
+				player.fPositionZ == -61.f && player.bPatternBound,
+			"FAILED, timeout, owner STOP and participant loss preserve pre-preparation actors, position and gameplay state");
+
+		const auto oldEpoch = request.iExpectedRunEpoch;
+		room->m_PlayerIdBySessionId[501u] = 1u;
+
+		auto restart = request;
+		restart.eOperation = KOUKUSAYDON_RAID_OPERATION::START;
+		restart.iRequestSequence = 3u;
+		restart.iExpectedRunEpoch = 0u;
+		restart.strReason.clear();
+		room->Handle_KoukuRaidRequest(501u, restart);
+
+		auto oldAck = restart;
+		oldAck.eOperation = KOUKUSAYDON_RAID_OPERATION::READY;
+		oldAck.iRequestSequence = 4u;
+		oldAck.iExpectedRunEpoch = oldEpoch;
+		room->Handle_KoukuRaidRequest(501u, oldAck);
+		tests.Require(
+			room->m_KoukuRaid.Get_Run().State.ePhase == KOUKUSAYDON_RAID_PHASE::PREPARING &&
+				room->m_KoukuRaid.Get_Run().State.iRunEpoch != oldEpoch &&
+				room->m_KoukuRaid.Get_Run().State.iReadyMask == 0u,
+			"An old READY cannot acknowledge or abort the next run after preparation failure");
+	}
+#endif
+	for (unsigned count = 1; count <= 4; ++count)
+	{
+		auto room = make_unique<CGameRoom>(WORLD_ID::KOUKUSAYDON_ARENA);
+		tests.Require(room->Is_Ready(), "Raid room loads navigation and world templates");
+
+		if (!room->Is_Ready())
+		{
+			continue;
+		}
+
+		auto& run = room->m_KoukuRaid.Get_Run();
+		vector<shared_ptr<CClientSession>> sessions;
+
+		for (unsigned id = 1; id <= count; ++id)
+		{
+			auto& player = room->m_Players[id];
+			player.iPlayerId = id;
+			player.iSessionId = 500u + id;
+			player.iNetEntityId = 100u + id;
+			player.iCurrentHp = player.iMaximumHp = 100u;
+			player.eCharacterClass = CHARACTER_CLASS_ID::LANCE_MASTER;
+			player.strNickName = "Raid-" + std::to_string(id);
+			player.isCombatReady = true;
+			player.fPositionX = 10.f + id;
+			player.fPositionZ = -60.f;
+			room->m_PlayerIdBySessionId[player.iSessionId] = id;
+
+			auto connection = std::make_shared<CClientSession>(
+				player.iSessionId,
+				INVALID_SOCKET,
+				CClientSession::FRAME_HANDLER{},
+				CClientSession::CLOSED_HANDLER{});
+
+			connection->m_isSendRunning.store(true);
+			room->m_Sessions.emplace(player.iSessionId, connection);
+			sessions.push_back(std::move(connection));
+		}
+
+		C2S_DEBUG_KOUKUSAYDON_RAID_REQUEST start;
+		start.iRequestSequence = 1u;
+		start.eWorldId = WORLD_ID::KOUKUSAYDON_ARENA;
+		start.strStartGateId = "GATE1";
+		start.ExpectedGameplayRevision = room->m_GameplayCatalog.Get_ActiveRevision();
+		start.iActionSourceRevision =
+			CKoukuSaydonBrain::Resolve_ProductSourceRevision(room->m_GameplayCatalog.Active());
+		start.iSequenceSourceRevision = room->m_GameplayCatalog.Active().Find_KoukuRaidGate("GATE1")->iSequenceRevision;
+		room->m_iServerTick = 10u;
+
+		const auto originalEntityCount = room->m_WorldEntities.size();
+		CKoukuRaidChecks::Begin(tests, *room, 501u, start);
+		constexpr unsigned preparationTicks = 20u * 60u * 30u;
+		tests.Require(
+			run.State.ePhase == KOUKUSAYDON_RAID_PHASE::PREPARING && run.State.iStartTick == 0u &&
+				run.State.iEndTick == 10u + preparationTicks && run.State.ParticipantPlayerIds.size() == count,
+			"Real START command pins the roster and enters bounded resource preparation without starting the cinematic");
+
+		if (run.State.ePhase != KOUKUSAYDON_RAID_PHASE::PREPARING)
+		{
+			std::cout << "[RAID START] " << room->m_strStatus << '\n';
+			continue;
+		}
+
+		auto ack = start;
+		ack.iRequestSequence = 2u;
+		ack.iExpectedRunEpoch = run.State.iRunEpoch;
+		ack.eOperation = KOUKUSAYDON_RAID_OPERATION::READY;
+
+		if (count > 1u)
+		{
+			auto foreignStop = ack;
+			foreignStop.eOperation = KOUKUSAYDON_RAID_OPERATION::STOP;
+			room->Handle_KoukuRaidRequest(500u + count, foreignStop);
+			tests.Require(
+				run.State.ePhase == KOUKUSAYDON_RAID_PHASE::PREPARING,
+				"A non-owner cannot cancel preparation");
+		}
+
+		string reason;
+		auto stale = ack;
+		++stale.iSequenceSourceRevision;
+		tests.Require(
+			!room->Apply_KoukuRaidReadiness(501u, stale, reason) && !run.State.iReadyMask,
+			"A mismatched Sequence revision cannot acknowledge preparation");
+		stale = ack;
+		++stale.iActionSourceRevision;
+		tests.Require(
+			!room->Apply_KoukuRaidReadiness(501u, stale, reason) && !run.State.iReadyMask,
+			"A mismatched Action revision cannot acknowledge preparation");
+		stale = ack;
+		++stale.iExpectedRunEpoch;
+		tests.Require(
+			!room->Apply_KoukuRaidReadiness(501u, stale, reason) && !run.State.iReadyMask,
+			"An ACK from a different raid epoch is isolated");
+		room->m_PlayerIdBySessionId[999u] = 999u;
+		tests.Require(
+			!room->Apply_KoukuRaidReadiness(999u, ack, reason) && !run.State.iReadyMask,
+			"Late-join observers cannot acknowledge the fixed START roster");
+		room->m_PlayerIdBySessionId.erase(999u);
+
+		for (unsigned id = 1; id <= count; ++id)
+		{
+			room->Handle_KoukuRaidRequest(500u + id, ack);
+
+			const auto mask = run.State.iReadyMask;
+			room->Handle_KoukuRaidRequest(500u + id, ack);
+			tests.Require(
+				run.State.iReadyMask == mask,
+				"Duplicate READY is idempotent through the real session command handler");
+			tests.Require(
+				run.State.ePhase == KOUKUSAYDON_RAID_PHASE::PREPARING &&
+					room->m_WorldEntities.size() == originalEntityCount &&
+					room->m_Players.at(id).fPositionX == 10.f + id,
+				"Every READY preserves existing actors and positions until the shared fixed-tick commit");
+
+			if (id < count)
+			{
+				room->Update_KoukuRaid(11u);
+				tests.Require(
+					run.State.ePhase == KOUKUSAYDON_RAID_PHASE::PREPARING,
+					"One missing participant prevents cinematic start");
+			}
+		}
+
+		room->m_iServerTick = 12u;
+		room->Update_KoukuRaid(12u);
+		tests.Require(
+			run.State.ePhase == KOUKUSAYDON_RAID_PHASE::CINEMATIC && run.State.iStartTick == 13u,
+			"All participants READY commits one common future cinematic tick");
+		unsigned proposalSequence = 1u;
+
+		for (const auto* gateId : {"GATE1", "GATE2", "GATE3"})
+		{
+			const auto* gate = run.pCatalog->Find_KoukuRaidGate(gateId);
+			tests.Require(
+				run.State.ePhase == KOUKUSAYDON_RAID_PHASE::CINEMATIC && run.State.strGateId == gateId,
+				"The next gate remains cinematic until its authored end");
+
+			auto end = run.State.iEndTick;
+			room->m_iServerTick = end - 1u;
+			room->Update_KoukuRaid(end - 1u);
+			tests.Require(
+				run.State.ePhase == KOUKUSAYDON_RAID_PHASE::CINEMATIC && run.iPrimaryBossId == INVALID_NET_ENTITY_ID,
+				"Combat actor admission cannot run one tick before the sequence ends");
+			room->m_iServerTick = end;
+			room->Update_KoukuRaid(end);
+
+			for (const auto& arrival : gate->Arrivals)
+			{
+				if (arrival.bClear || arrival.iSlot >= count)
+				{
+					continue;
+				}
+
+				const auto& player = room->m_Players.at(run.PlayerIds[arrival.iSlot]);
+				tests.Require(
+					std::abs(player.fPositionX - arrival.Position[0]) < .01f &&
+						std::abs(player.fPositionZ - arrival.Position[2]) < .01f,
+					"Each participating player arrives at its authored sequence slot");
+			}
+
+			if (string(gateId) == "GATE3")
+			{
+				tests.Require(
+					run.State.ePhase == KOUKUSAYDON_RAID_PHASE::WAIT_ENTRY && !run.bEntryRunning &&
+						run.iPrimaryBossId == INVALID_NET_ENTITY_ID && room->m_KoukuRaid.Is_InputBlocked(),
+					"Gate 3 intro holds the authored arrival positions with gameplay blocked until assembly completes");
+				CPacketWriter writer;
+				tests.Require(Write_Message(writer, run.State), "Gate 3 entry wait has a valid replicated packet");
+				CPacketReader reader{writer.Get_Buffer()};
+				S2C_KOUKUSAYDON_RAID_STATE decoded;
+				tests.Require(
+					Read_Message(reader, decoded) && decoded.ePhase == KOUKUSAYDON_RAID_PHASE::WAIT_ENTRY &&
+						decoded.strGateId == "GATE3",
+					"Gate 3 entry wait survives the Shared writer and reader");
+
+				auto invalid = run.State;
+				invalid.strGateId = "GATE2";
+				CPacketWriter invalidWriter;
+				tests.Require(!Write_Message(invalidWriter, invalid), "Other gates cannot claim Gate 3 entry wait");
+				room->m_iServerTick = end + 900u;
+				room->Update_KoukuRaid(end + 900u);
+				tests.Require(
+					run.State.ePhase == KOUKUSAYDON_RAID_PHASE::WAIT_ENTRY && !run.bEntryRunning,
+					"Elapsed cinematic time cannot start Gate 3 combat before the leader gathers in the entry aura");
+
+				const auto firstX = room->m_Players.at(1u).fPositionX;
+				room->m_Players.at(count).bPatternBound = true;
+				tests.Require(
+					!room->Enter_KoukuRaidCombat(3u, room->m_iServerTick) &&
+						room->m_Players.at(1u).fPositionX == firstX &&
+						run.State.ePhase == KOUKUSAYDON_RAID_PHASE::WAIT_ENTRY && !run.bEntryRunning,
+					"A rejected participant keeps the entire arrival formation and flow unchanged");
+				room->m_Players.at(count).bPatternBound = false;
+
+				const auto beforeAdmissionPlayers = room->m_Players;
+				const auto beforeAdmissionEntities = room->m_WorldEntities.size();
+				const auto beforeAdmissionGate = room->m_GateProgress;
+				const auto gameplayPin = run.State.PinnedGameplayRevision;
+				run.State.PinnedGameplayRevision = {};
+				tests.Require(
+					!room->Enter_KoukuRaidCombat(3u, room->m_iServerTick) &&
+						run.State.ePhase == KOUKUSAYDON_RAID_PHASE::WAIT_ENTRY &&
+						room->m_WorldEntities.size() == beforeAdmissionEntities &&
+						room->m_GateProgress.iCurrentGate == beforeAdmissionGate.iCurrentGate &&
+						room->m_GateProgress.iClearedMask == beforeAdmissionGate.iClearedMask,
+					"Rejected first-flow admission preserves Gate 3 arrival state before any actor or GateProgress commit");
+
+				for (const auto& [id, player] : room->m_Players)
+				{
+					const auto& previous = beforeAdmissionPlayers.at(id);
+					tests.Require(
+						player.fPositionX == previous.fPositionX && player.fPositionY == previous.fPositionY &&
+							player.fPositionZ == previous.fPositionZ && player.iCurrentHp == previous.iCurrentHp,
+						"Rejected first-flow admission preserves every Gate 3 player");
+				}
+
+				run.State.PinnedGameplayRevision = gameplayPin;
+				auto& entryLeader = room->m_Players.at(run.State.iOwnerPlayerId);
+				entryLeader.fPositionX = -22.20617676f;
+				entryLeader.fPositionY = 25.6f;
+				entryLeader.fPositionZ = 954.5942993f;
+				++room->m_iServerTick;
+				room->Expire_GateProgressVote();
+				++room->m_iServerTick;
+				room->Expire_GateProgressVote();
+				room->m_iServerTick += 299u;
+				room->Expire_GateProgressVote();
+				tests.Require(
+					run.State.ePhase == KOUKUSAYDON_RAID_PHASE::WAIT_ENTRY && !room->m_GateProgress.iProposalId,
+					"At 299 Server ticks the prepared Gate 3 raid remains on the terrace without a vote");
+				++room->m_iServerTick;
+				room->Expire_GateProgressVote();
+
+				for (const auto id : run.PlayerIds)
+				{
+					tests.Require(
+						std::abs(room->m_Players.at(id).fPositionX + 2.45f) < .01f &&
+							std::abs(room->m_Players.at(id).fPositionZ - 945.17f) < .01f,
+						"Automatic Gate 3 entry moves every player to the existing combat spawn");
+				}
+
+				tests.Require(
+					run.bGate3CombatEntered && !room->m_KoukuRaid.Is_InputBlocked(),
+					"First Gate 3 entry enables combat and future restart semantics");
+			}
+
+			if (run.State.ePhase != KOUKUSAYDON_RAID_PHASE::COMBAT)
+			{
+				std::cout << "[RAID STATUS] " << gateId << ": " << run.State.strReason << '\n';
+			}
+
+			CKoukuRaidChecks::Finish_EntryIdle(tests, *room);
+			end = room->m_iServerTick;
+			tests.Require(
+				run.State.ePhase == KOUKUSAYDON_RAID_PHASE::COMBAT && run.bEntryRunning,
+				"Sequence completion starts the saved Server pattern flow");
+
+			if (run.State.ePhase != KOUKUSAYDON_RAID_PHASE::COMBAT)
+			{
+				break;
+			}
+
+			if (string(gateId) == "GATE1" || string(gateId) == "GATE3")
+			{
+				if (count > 1u)
+				{
+					C2S_GATE_PROGRESS_PROPOSE unauthorized;
+					unauthorized.iRequestSequence = proposalSequence++;
+					unauthorized.eWorldId = WORLD_ID::KOUKUSAYDON_ARENA;
+					unauthorized.eKind = GATE_PROGRESS_KIND::RESTART;
+					room->Handle_GateProgressPropose(500u + count, unauthorized);
+					tests.Require(!room->m_GateProgress.iProposalId, "Only the raid owner can propose a gate vote");
+				}
+
+				room->m_Players.at(1u).iCurrentHp = 0u;
+				room->m_Players.at(1u).eAction = PLAYER_ACTION_STATE::DEAD;
+				CKoukuRaidChecks::Propose(proposalSequence, room, GATE_PROGRESS_KIND::RESTART);
+
+				for (unsigned id = 2u; id <= count; ++id)
+				{
+					CKoukuRaidChecks::Respond(proposalSequence, room, id, true);
+				}
+
+				tests.Require(
+					run.State.ePhase == KOUKUSAYDON_RAID_PHASE::CINEMATIC && run.State.strGateId == gateId &&
+						run.State.strSequencePatternId == gate->strIntroPatternId &&
+						room->m_Players.at(1u).iCurrentHp == 100u,
+					"An approved restart revives participants and replays the same gate intro before combat");
+				end = run.State.iEndTick;
+				room->m_iServerTick = end;
+				room->Update_KoukuRaid(end);
+				CKoukuRaidChecks::Finish_EntryIdle(tests, *room);
+				end = room->m_iServerTick;
+				tests.Require(
+					run.State.ePhase == KOUKUSAYDON_RAID_PHASE::COMBAT && run.bEntryRunning,
+					"Restarted intro resumes the first authored flow entry");
+			}
+
+			SERVER_WORLD_ENTITY dead;
+			dead.iNetEntityId = run.iPrimaryBossId;
+			dead.iCurrentHp = 100u;
+			room->Notify_KoukuRaidBossDeath(dead, end + 1u);
+			tests.Require(
+				run.State.ePhase == KOUKUSAYDON_RAID_PHASE::COMBAT,
+				"Living boss cannot trigger a gate transition");
+
+			if (string(gateId) == "GATE2")
+			{
+				auto supporting = dead;
+				++supporting.iNetEntityId;
+				supporting.iCurrentHp = 0u;
+				supporting.strPlacementId = "boss.koukusaydon.g2.big-saydon";
+				room->Notify_KoukuRaidBossDeath(supporting, end + 1u);
+				room->Notify_GateBossDeath(supporting);
+				tests.Require(
+					run.State.ePhase == KOUKUSAYDON_RAID_PHASE::COMBAT && !(room->m_GateProgress.iClearedMask & 2u),
+					"Gate 2 supporting actor cannot clear the pinned primary boss encounter");
+			}
+
+			for (const auto& session : sessions)
+			{
+				session->m_OutboundFrames.clear();
+				session->m_iQueuedOutboundBytes = 0u;
+			}
+
+			dead.iCurrentHp = 0u;
+			room->Notify_KoukuRaidBossDeath(dead, end + 2u);
+
+			for (const auto& session : sessions)
+			{
+				unsigned resultCount = 0u;
+				bool actualRoster = false;
+
+				for (const auto& frame : session->m_OutboundFrames)
+				{
+					if (frame.ePacketType != PACKET_TYPE::S2C_RAID_MVP_RESULT)
+					{
+						continue;
+					}
+
+					++resultCount;
+					S2C_RAID_MVP_RESULT result;
+					CPacketReader reader(span<const uint8_t>(frame.Bytes).subspan(PACKET_HEADER_BYTES));
+
+					actualRoster = Read_Message(reader, result) && result.iGate == room->m_GateProgress.iCurrentGate &&
+								   result.Participants.size() == count &&
+								   CKoukuRaidChecks::Check_Participants(
+									   room,
+									   result.Participants.begin(),
+									   result.Participants.end());
+				}
+
+				tests.Require(
+					string(gateId) == "GATE3" ? resultCount == 0u : resultCount == 1u && actualRoster,
+					"Immediate Gate 1/2 clear sends the actual zero-damage roster MVP once; Gate 3 false clear sends none");
+			}
+
+			const auto currentGate = room->m_GateProgress.iCurrentGate;
+			tests.Require(
+				run.State.ePhase == KOUKUSAYDON_RAID_PHASE::WAIT_GATE &&
+					(room->m_GateProgress.iClearedMask & (1u << (currentGate - 1u))),
+				"Actual primary boss death opens the existing clear UI and waits without a deadline");
+
+			if (currentGate == 3u)
+			{
+				const auto* encore = run.pCatalog->Find_KoukuRaidGate("BINGO");
+				tests.Require(
+					encore && !encore->strIntroPatternId.empty() && run.State.iEndTick == end + 152u &&
+						room->m_KoukuRaid.Is_InputBlocked(),
+					"Gate 3 false clear reserves exactly five Server seconds and blocks gameplay");
+				CKoukuRaidChecks::Propose(proposalSequence, room, GATE_PROGRESS_KIND::ADVANCE);
+				tests.Require(
+					!room->m_GateProgress.iProposalId && !room->Enter_KoukuRaidCombat(4u, room->m_iServerTick),
+					"A vote or direct entry cannot bypass the pending encore");
+				continue;
+			}
+
+			room->m_iServerTick = end + 9000u;
+			room->Update_KoukuRaid(end + 9000u);
+			tests.Require(
+				run.State.ePhase == KOUKUSAYDON_RAID_PHASE::WAIT_GATE && run.State.strGateId == gateId,
+				"Other cleared gates retain their explicit next-gate vote");
+
+			if (count > 1u)
+			{
+				CKoukuRaidChecks::Propose(proposalSequence, room, GATE_PROGRESS_KIND::ADVANCE);
+				tests.Require(
+					room->m_GateProgress.Voters.size() == count &&
+						run.State.ePhase == KOUKUSAYDON_RAID_PHASE::WAIT_GATE,
+					"Every pinned participant votes even when the room players have no party object");
+				room->m_PlayerIdBySessionId[999u] = 999u;
+				C2S_GATE_PROGRESS_RESPOND observer;
+				observer.iRequestSequence = proposalSequence++;
+				observer.iProposalId = room->m_GateProgress.iProposalId;
+				observer.bAccepted = true;
+				room->Handle_GateProgressRespond(999u, observer);
+				room->m_PlayerIdBySessionId.erase(999u);
+				tests.Require(
+					room->m_GateProgress.Accepted.size() == 1u,
+					"A late join cannot approve a fixed-roster gate vote");
+				CKoukuRaidChecks::Respond(proposalSequence, room, 2u, false);
+				tests.Require(
+					!room->m_GateProgress.iProposalId && run.State.ePhase == KOUKUSAYDON_RAID_PHASE::WAIT_GATE,
+					"Declining gate entry preserves the cleared gate and its presentation pin");
+				CKoukuRaidChecks::Propose(proposalSequence, room, GATE_PROGRESS_KIND::ADVANCE);
+				room->m_iServerTick = room->m_GateProgress.iDeadlineTick;
+				room->Expire_GateProgressVote();
+				tests.Require(
+					!room->m_GateProgress.iProposalId && run.State.ePhase == KOUKUSAYDON_RAID_PHASE::WAIT_GATE,
+					"A gate vote timeout does not start a sequence or despawn the arena");
+			}
+
+			CKoukuRaidChecks::Propose(proposalSequence, room, GATE_PROGRESS_KIND::ADVANCE);
+
+			for (unsigned id = 2u; id <= count; ++id)
+			{
+				tests.Require(
+					run.State.ePhase == KOUKUSAYDON_RAID_PHASE::WAIT_GATE,
+					"Partial gate approval cannot start the next sequence");
+				CKoukuRaidChecks::Respond(proposalSequence, room, id, true);
+			}
+
+			tests.Require(
+				run.State.ePhase == KOUKUSAYDON_RAID_PHASE::CINEMATIC,
+				"Only unanimous gate entry approval starts the next cinematic");
+
+			if (string(gateId) == "GATE2")
+			{
+				tests.Require(
+					!run.bClearCinematic && run.State.strGateId == "GATE3" &&
+						run.State.strSequencePatternId == run.pCatalog->Find_KoukuRaidGate("GATE3")->strIntroPatternId,
+					"Approved Gate 2 exit starts only the Gate 3 intro without an extra clear movie");
+			}
+		}
+
+		tests.Require(
+			run.State.ePhase == KOUKUSAYDON_RAID_PHASE::WAIT_GATE && room->m_GateProgress.iClearedMask == 7u,
+			"One to four participants can clear every gate with explicit UI approvals");
+
+		if (const auto* bingo = run.pCatalog->Find_KoukuRaidGate("BINGO"))
+		{
+			// The saved encore removes 5000 ms of lead-in while retaining its audio tail.
+			tests.Require(
+				bingo->strIntroPatternId == "KOUKUSAYDON_G1_PATTERN_10" && bingo->iIntroDurationMs == 21322u &&
+					bingo->Entries.size() == 35u && !bingo->strLoopStartEntryId.empty(),
+				"Published Bingo pins the trimmed 21322 ms encore before its saved independent combat flow");
+
+			if (bingo->Entries.empty())
+			{
+				continue;
+			}
+
+			const auto encoreStartTick = run.State.iEndTick;
+			room->m_iServerTick = encoreStartTick - 1u;
+			room->Update_KoukuRaid(room->m_iServerTick);
+			tests.Require(
+				run.State.strGateId == "GATE3" && run.State.ePhase == KOUKUSAYDON_RAID_PHASE::WAIT_GATE,
+				"One tick before five seconds the false-clear scene is retained");
+			room->m_iServerTick = encoreStartTick;
+			room->Update_KoukuRaid(room->m_iServerTick);
+			tests.Require(
+				run.State.strGateId == "BINGO" && run.State.ePhase == KOUKUSAYDON_RAID_PHASE::CINEMATIC &&
+					!run.bClearCinematic && run.State.strSequencePatternId == bingo->strIntroPatternId &&
+					run.State.iStartTick == encoreStartTick && room->m_KoukuRaid.Is_InputBlocked(),
+				"The five-second deadline starts one server-clock encore without a vote");
+			CPacketWriter encoreWriter;
+			tests.Require(Write_Message(encoreWriter, run.State), "Encore intro is valid on the Shared wire");
+			room->m_iServerTick = run.State.iEndTick - 1u;
+			room->Update_KoukuRaid(room->m_iServerTick);
+			// 앙코르 종료 직전 틱에 빙고 전투 진입을 시도한다.
+			// 한 틱이라도 먼저 성공하면 연출 마지막 프레임이 전투에 잘린다.
+			tests.Require(
+				!room->Enter_KoukuRaidCombat(4u, room->m_iServerTick) &&
+					run.State.ePhase == KOUKUSAYDON_RAID_PHASE::CINEMATIC,
+				"Bingo combat cannot cut the encore short by one tick");
+			room->m_iServerTick = run.State.iEndTick;
+
+			const auto originalPlayers = room->m_Players;
+			const auto originalWorldCount = room->m_WorldEntities.size();
+			const auto originalGate = room->m_GateProgress;
+			const auto gameplayPin = run.State.PinnedGameplayRevision;
+			run.State.PinnedGameplayRevision = {};
+			tests.Require(
+				!room->Enter_KoukuRaidCombat(4u, room->m_iServerTick) && run.State.strGateId == "BINGO" &&
+					run.State.ePhase == KOUKUSAYDON_RAID_PHASE::CINEMATIC &&
+					room->m_WorldEntities.size() == originalWorldCount &&
+					room->m_GateProgress.iCurrentGate == originalGate.iCurrentGate &&
+					room->m_GateProgress.iClearedMask == originalGate.iClearedMask,
+				"Rejected Bingo test admission preserves old actors, gate progress and the cleared flow");
+
+			for (const auto& [id, player] : room->m_Players)
+			{
+				const auto& previous = originalPlayers.at(id);
+				tests.Require(
+					player.fPositionX == previous.fPositionX && player.fPositionY == previous.fPositionY &&
+						player.fPositionZ == previous.fPositionZ && player.iCurrentHp == previous.iCurrentHp,
+					"Rejected Bingo test admission preserves the full formation");
+			}
+
+			run.State.PinnedGameplayRevision = gameplayPin;
+
+			const auto originalSupport = room->m_ServerNavigation.Get_RuntimeSupportSurfaces();
+			auto blockedSupport = originalSupport;
+			blockedSupport.push_back({"contract.bingo.entry.height", -3.4f, 1147.44f, 2.f, 5.f});
+			string supportStatus;
+			tests.Require(
+				room->m_ServerNavigation.Set_RuntimeSupportSurfaces(blockedSupport, supportStatus),
+				"Bingo rejection fixture stages an incompatible destination deck");
+			tests.Require(
+				!room->Enter_KoukuRaidCombat(4u, room->m_iServerTick) && run.State.strGateId == "BINGO" &&
+					run.State.ePhase == KOUKUSAYDON_RAID_PHASE::CINEMATIC &&
+					room->m_WorldEntities.size() == originalWorldCount,
+				"Rejected Bingo navigation preserves the cleared gate, flow and existing world");
+
+			for (const auto& [id, player] : room->m_Players)
+			{
+				const auto& previous = originalPlayers.at(id);
+				tests.Require(
+					player.fPositionX == previous.fPositionX && player.fPositionY == previous.fPositionY &&
+						player.fPositionZ == previous.fPositionZ && player.iCurrentHp == previous.iCurrentHp,
+					"Rejected Bingo entry does not partially move or revive any participant");
+			}
+
+			tests.Require(
+				room->m_ServerNavigation.Set_RuntimeSupportSurfaces(originalSupport, supportStatus),
+				"Bingo rejection fixture restores the original destination deck");
+			room->m_Players.at(count).iCurrentHp = 0u;
+			room->m_Players.at(count).eAction = PLAYER_ACTION_STATE::DEAD;
+			room->Update_KoukuRaid(room->m_iServerTick);
+			CKoukuRaidChecks::Finish_EntryIdle(tests, *room);
+			tests.Require(
+				run.State.strGateId == "BINGO" && run.State.ePhase == KOUKUSAYDON_RAID_PHASE::COMBAT &&
+					run.bEntryRunning && room->m_GateProgress.iCurrentGate == 4u &&
+					!room->m_KoukuRaid.Is_InputBlocked(),
+				"Encore completion revives the full roster and starts the saved Bingo combat flow");
+
+			if (run.State.strGateId != "BINGO" || run.State.ePhase != KOUKUSAYDON_RAID_PHASE::COMBAT)
+			{
+				continue;
+			}
+
+			for (const auto& [id, player] : room->m_Players)
+			{
+				tests.Require(
+					player.iCurrentHp == player.iMaximumHp && std::abs(player.fPositionX + 3.4f) < .01f &&
+						std::abs(player.fPositionZ - 1147.44f) < .01f,
+					"Bingo entry revives and moves the complete fixed roster to its authored combat spawn");
+			}
+
+			CKoukuRaidChecks::Verify_BingoFlow(tests, *room, room->m_iServerTick + 1u, false);
+
+			for (auto& [id, player] : room->m_Players)
+			{
+				player.iCurrentHp = player.iMaximumHp = 100u;
+			}
+
+			for (auto& entity : room->m_WorldEntities)
+			{
+				if (entity.iNetEntityId == run.iPrimaryBossId)
+				{
+					entity.fPositionX = -3.4f;
+					entity.fPositionY = 0.f;
+					entity.fPositionZ = 1147.44f;
+				}
+			}
+
+			room->m_Players.at(count).iCurrentHp = 0u;
+			room->m_Players.at(count).eAction = PLAYER_ACTION_STATE::DEAD;
+			CKoukuRaidChecks::Propose(proposalSequence, room, GATE_PROGRESS_KIND::RESTART);
+
+			for (unsigned id = 2u; id <= count; ++id)
+			{
+				CKoukuRaidChecks::Respond(proposalSequence, room, id, true);
+			}
+
+			CKoukuRaidChecks::Finish_EntryIdle(tests, *room);
+			tests.Require(
+				run.State.strGateId == "BINGO" && run.State.ePhase == KOUKUSAYDON_RAID_PHASE::COMBAT &&
+					run.State.iFlowEntryIndex == 0u && run.bEntryRunning &&
+					room->m_Players.at(count).iCurrentHp == 100u,
+				"Bingo restart revives the roster and ignores its soon-despawned boss blocking the original spawn");
+			room->Stop_KoukuRaid("Standalone Bingo START contract");
+
+			auto bingoStart = start;
+			bingoStart.iRequestSequence = 100u;
+			bingoStart.strStartGateId = "BINGO";
+			CPacketWriter requestWriter;
+			tests.Require(Write_Message(requestWriter, bingoStart), "Standalone Bingo START has a valid typed request");
+			CKoukuRaidChecks::Begin(tests, *room, 501u, bingoStart);
+			tests.Require(
+				run.State.strGateId == "BINGO" && run.State.ePhase == KOUKUSAYDON_RAID_PHASE::PREPARING &&
+					run.State.strSequencePatternId.empty() && !run.bEntryRunning,
+				"Standalone Bingo START pins its cinematic resources while retaining direct combat entry");
+			CPacketWriter prepareWriter;
+			tests.Require(
+				Write_Message(prepareWriter, run.State),
+				"No-intro Bingo preparation can be broadcast to real clients");
+			CPacketReader prepareReader{prepareWriter.Get_Buffer()};
+			S2C_KOUKUSAYDON_RAID_STATE preparation;
+			tests.Require(
+				Read_Message(prepareReader, preparation) && preparation.strGateId == "BINGO" &&
+					preparation.ePhase == KOUKUSAYDON_RAID_PHASE::PREPARING && preparation.strSequencePatternId.empty(),
+				"No-intro Bingo preparation survives the Shared writer and reader");
+
+			auto bingoReady = bingoStart;
+			bingoReady.iRequestSequence = 101u;
+			bingoReady.eOperation = KOUKUSAYDON_RAID_OPERATION::READY;
+			bingoReady.iExpectedRunEpoch = run.State.iRunEpoch;
+
+			for (unsigned id = 1u; id <= count; ++id)
+			{
+				room->Handle_KoukuRaidRequest(500u + id, bingoReady);
+			}
+
+			++room->m_iServerTick;
+			room->Update_KoukuRaid(room->m_iServerTick);
+			CKoukuRaidChecks::Finish_EntryIdle(tests, *room);
+			tests.Require(
+				run.State.strGateId == "BINGO" && run.State.ePhase == KOUKUSAYDON_RAID_PHASE::COMBAT &&
+					run.bEntryRunning,
+				"Standalone Bingo READY starts the same saved combat loop without a cinematic phase");
+
+			if (!bingo->strClearPatternId.empty())
+			{
+				tests.Require(
+					bingo->strClearPatternId == "KOUKUSAYDON_G1_PATTERN_9" && bingo->iClearDurationMs >= 49083u,
+					"Published Bingo clear reuses its original ending and finite sound tail clock");
+				SERVER_WORLD_ENTITY endingBoss;
+				endingBoss.iNetEntityId = run.iPrimaryBossId;
+				endingBoss.iCurrentHp = 0u;
+				endingBoss.eAction = SERVER_ENTITY_ACTION::DEAD;
+				endingBoss.strPlacementId = bingo->strPrimaryBossPlacementId;
+
+				const auto primaryBeforeDeath = run.iPrimaryBossId;
+				room->Notify_KoukuRaidBossDeath(endingBoss, ++room->m_iServerTick);
+				room->Notify_GateBossDeath(endingBoss);
+				tests.Require(
+					run.State.ePhase == KOUKUSAYDON_RAID_PHASE::WAIT_GATE &&
+						!(room->m_GateProgress.iClearedMask & 8u) && run.iPrimaryBossId == primaryBeforeDeath,
+					"Bingo death delays clear confirmation and defers actor cleanup beyond the boss iteration");
+				room->Update_KoukuRaid(++room->m_iServerTick);
+				tests.Require(
+					run.State.ePhase == KOUKUSAYDON_RAID_PHASE::CINEMATIC && run.bClearCinematic &&
+						run.State.strGateId == "BINGO" && run.State.strSequencePatternId == bingo->strClearPatternId &&
+						room->m_KoukuRaid.Is_InputBlocked() && !run.bEntryRunning &&
+						!(room->m_GateProgress.iClearedMask & 8u),
+					"The next safe tick starts the pinned Bingo ending and blocks combat until it finishes");
+				CPacketWriter endingWriter;
+				tests.Require(
+					Write_Message(endingWriter, run.State),
+					"Bingo ending state has a valid Shared wire contract");
+
+				const auto endingTick = run.State.iEndTick;
+				room->m_iServerTick = endingTick - 1u;
+				room->Update_KoukuRaid(room->m_iServerTick);
+				tests.Require(
+					run.State.ePhase == KOUKUSAYDON_RAID_PHASE::CINEMATIC && !(room->m_GateProgress.iClearedMask & 8u),
+					"Bingo ending keeps the clear flag pending until the last presentation tick");
+				room->m_iServerTick = endingTick;
+				room->Update_KoukuRaid(endingTick);
+				tests.Require(
+					run.State.ePhase == KOUKUSAYDON_RAID_PHASE::WAIT_GATE && run.State.strSequencePatternId.empty() &&
+						run.State.iEndTick == 0u && (room->m_GateProgress.iClearedMask & 8u) && run.bClearCinematic,
+					"Bingo ending completes once and commits its clear flag without restarting combat");
+				room->m_iServerTick += 9000u;
+				room->Update_KoukuRaid(room->m_iServerTick);
+				tests.Require(
+					run.State.ePhase == KOUKUSAYDON_RAID_PHASE::WAIT_GATE && run.State.strSequencePatternId.empty() &&
+						!run.bEntryRunning,
+					"Finished Bingo ending remains idle and cannot replay on subsequent ticks");
+			}
+		}
+		else
+		{
+			std::cout
+				<< "[RAID BINGO] Published Bingo gate not present; the optional transition contract was not exercised.\n";
+		}
+	}
+}
+
+// 검사 호출 · CServerGameplayContractRunner::Run_KoukuRaidIntegration
+void CServerGameplayContractRunner::Run_KoukuGate3Entry(TESTS& tests)
+{
+	tests.Require(
+		Is_KoukuGate3EntryAura(-22.20617676f, 25.59f, 954.5942993f) &&
+			!Is_KoukuGate3EntryAura(-11.9999292f, 25.59f, 964.54328125f) &&
+			!Is_KoukuGate3EntryAura(-22.20617676f, 1.32f, 954.5942993f) &&
+			!Is_KoukuGate3EntryAura(numeric_limits<float>::quiet_NaN(), 25.59f, 954.5942993f),
+		"Gate 3 entry aura admits its source square and excludes the respawn aura, lower floor and nonfinite input");
+	tests.Require(
+		Is_KoukuGate3EntryTerrace(-17.509552f, 25.6f, 960.53015f) &&
+			!Is_KoukuGate3EntryTerrace(-17.509552f, 1.32f, 960.53015f) &&
+			!Is_KoukuGate3EntryTerrace(-31.f, 25.6f, 960.53015f) &&
+			!Is_KoukuGate3EntryTerrace(numeric_limits<float>::quiet_NaN(), 25.6f, 960.53015f),
+		"Gate 3 entry deck predicate admits the authored arrival and excludes the lower floor, outside and nonfinite input");
+	C2S_GATE_PROGRESS_PROPOSE wire;
+	wire.iRequestSequence = 1u;
+	wire.eWorldId = WORLD_ID::KOUKUSAYDON_ARENA;
+	wire.eKind = GATE_PROGRESS_KIND::ENTER_GATE3;
+	CPacketWriter writer;
+	tests.Require(Write_Message(writer, wire), "Explicit Gate 3 entry writes the existing gate proposal packet");
+	CPacketReader reader{writer.Get_Buffer()};
+	C2S_GATE_PROGRESS_PROPOSE decoded;
+	tests.Require(
+		Read_Message(reader, decoded) && decoded.eKind == GATE_PROGRESS_KIND::ENTER_GATE3,
+		"Explicit Gate 3 entry round-trips through the production packet codec");
+
+	auto invalidBytes = writer.Get_Buffer();
+	invalidBytes.back() = static_cast<uint8_t>(GATE_PROGRESS_KIND::END);
+	CPacketReader invalidReader{invalidBytes};
+	tests.Require(!Read_Message(invalidReader, decoded), "Unknown gate proposal kind remains rejected");
+	S2C_GATE_PROGRESS_STATE state;
+	state.eWorldId = WORLD_ID::KOUKUSAYDON_ARENA;
+	state.iGateCount = 4u;
+	state.eKind = GATE_PROGRESS_KIND::ENTER_GATE3;
+	state.bClosed = true;
+	state.eResult = GATE_PROGRESS_VOTE_RESULT::CANCELLED;
+	CPacketWriter stateWriter;
+	tests.Require(Write_Message(stateWriter, state), "Automatic Gate 3 closed result with no proposal encodes");
+	CPacketReader stateReader{stateWriter.Get_Buffer()};
+	S2C_GATE_PROGRESS_STATE decodedState;
+	tests.Require(
+		Read_Message(stateReader, decodedState) && decodedState.eKind == GATE_PROGRESS_KIND::ENTER_GATE3 &&
+			decodedState.bClosed && !decodedState.iProposalId &&
+			decodedState.eResult == GATE_PROGRESS_VOTE_RESULT::CANCELLED,
+		"Automatic Gate 3 failure remains a closed result with no vote through the state packet");
+
+	for (unsigned count = 1u; count <= 4u; ++count)
+	{
+		auto room = make_unique<CGameRoom>(WORLD_ID::KOUKUSAYDON_ARENA);
+		tests.Require(room->Is_Ready(), "Gate 3 entry fixture loads the actual catalog, world and navigation");
+
+		if (!room->Is_Ready())
+		{
+			continue;
+		}
+
+		vector<shared_ptr<CClientSession>> sessions;
+
+		for (unsigned id = 1u; id <= count + 1u; ++id)
+		{
+			auto& player = room->m_Players[id];
+			player.iPlayerId = id;
+			player.iSessionId = 500u + id;
+			player.iNetEntityId = 100u + id;
+			player.iCurrentHp = player.iMaximumHp = 100u;
+			player.eCharacterClass = CHARACTER_CLASS_ID::LANCE_MASTER;
+			player.isCombatReady = true;
+			player.fPositionX = -22.20617676f;
+			player.fPositionY = 25.6f;
+			player.fPositionZ = 954.5942993f;
+
+			if (id > count)
+			{
+				player.fPositionX = 20.f;
+				player.fPositionZ = 970.f;
+			}
+
+			room->m_PlayerIdBySessionId[player.iSessionId] = id;
+
+			auto connection = std::make_shared<CClientSession>(
+				player.iSessionId,
+				INVALID_SOCKET,
+				CClientSession::FRAME_HANDLER{},
+				CClientSession::CLOSED_HANDLER{});
+
+			connection->m_isSendRunning.store(true);
+			room->m_Sessions.emplace(player.iSessionId, connection);
+			sessions.push_back(std::move(connection));
+
+			if (id <= count)
+			{
+				room->m_PartyIdByPlayerId[id] = 77u;
+				room->m_PartyMembersByPartyId[77u].push_back(id);
+			}
+		}
+
+		tests.Require(
+			room->Spawn_GatePlacement("boss.koukusaydon.g2.big-saydon"),
+			"Preservation fixture has an existing disabled-placement boss");
+		room->m_GateProgress.iCurrentGate = count % 2u;
+
+		const auto previousGate = room->m_GateProgress.iCurrentGate;
+		const auto previousPlayers = room->m_Players;
+		const auto previousEntities = room->m_WorldEntities;
+		unsigned sequence = 1u;
+
+		CKoukuRaidChecks::Manual(wire, sequence, room);
+		CKoukuRaidChecks::Preserved2(tests, room, previousGate, previousEntities, previousPlayers);
+
+		if (count > 1u)
+		{
+			CKoukuRaidChecks::Manual(wire, sequence, room, count);
+			CKoukuRaidChecks::Preserved2(tests, room, previousGate, previousEntities, previousPlayers);
+		}
+
+		CKoukuRaidChecks::Begin_Countdown(room);
+		room->m_iServerTick += 299u;
+		CKoukuRaidChecks::Manual(wire, sequence, room);
+		room->Expire_GateProgressVote();
+		CKoukuRaidChecks::Preserved2(tests, room, previousGate, previousEntities, previousPlayers);
+		tests.Require(
+			room->m_ArenaAssembly.Is_Counting() && !room->m_ArenaAssembly.Has_Attempted(),
+			"Gate 3 manual commands cannot bypass the 300-tick Server countdown");
+		room->m_Players.at(count).iCurrentHp = 0u;
+		room->Expire_GateProgressVote();
+		tests.Require(!room->m_ArenaAssembly.Is_Counting(), "A dead participant resets Gate 3 assembly readiness");
+		room->m_Players.at(count).iCurrentHp = 100u;
+		CKoukuRaidChecks::Preserved2(tests, room, previousGate, previousEntities, previousPlayers);
+		room->m_Players.at(count).bPatternBound = true;
+		CKoukuRaidChecks::Complete_Countdown(room);
+		room->m_Players.at(count).bPatternBound = false;
+		CKoukuRaidChecks::Preserved2(tests, room, previousGate, previousEntities, previousPlayers);
+		tests.Require(
+			room->m_ArenaAssembly.Has_Attempted(),
+			"A failed automatic admission latches until the leader leaves");
+
+		const auto failedId = room->m_iNextNetEntityId;
+		const auto failedFrames = sessions.front()->m_OutboundFrames.size();
+		room->m_iServerTick += 30u;
+		room->Expire_GateProgressVote();
+		tests.Require(
+			room->m_iNextNetEntityId == failedId && room->m_GateProgress.iCurrentGate == previousGate &&
+				sessions.front()->m_OutboundFrames.size() == failedFrames,
+			"An occupied failed assembly does not retry or send another failure frame every tick");
+
+		const auto nextId = room->m_iNextNetEntityId;
+		room->m_iNextNetEntityId = INVALID_NET_ENTITY_ID;
+		CKoukuRaidChecks::Complete_Countdown(room);
+		room->m_iNextNetEntityId = nextId;
+		CKoukuRaidChecks::Preserved2(tests, room, previousGate, previousEntities, previousPlayers);
+
+		const auto navigation = room->m_ServerNavigation;
+		room->m_ServerNavigation = {};
+		CKoukuRaidChecks::Complete_Countdown(room);
+		room->m_ServerNavigation = navigation;
+		CKoukuRaidChecks::Preserved2(tests, room, previousGate, previousEntities, previousPlayers);
+		auto* gatePlacement =
+			const_cast<WORLD_BOOTSTRAP_PLACEMENT*>(room->Find_Placement("boss.koukusaydon.g3.saydon"));
+
+		tests.Require(gatePlacement != nullptr, "Gate 3 staged boss has an authored placement");
+
+		if (gatePlacement)
+		{
+			const auto archetype = gatePlacement->strArchetypeId;
+			gatePlacement->strArchetypeId = "invalid.gate3.contract";
+			CKoukuRaidChecks::Complete_Countdown(room);
+			gatePlacement->strArchetypeId = archetype;
+			CKoukuRaidChecks::Preserved2(tests, room, previousGate, previousEntities, previousPlayers);
+		}
+
+		if (count > 1u)
+		{
+			CKoukuRaidChecks::Begin_Countdown(room);
+			room->m_iServerTick += 300u;
+			std::swap(room->m_PartyMembersByPartyId[77u].front(), room->m_PartyMembersByPartyId[77u].back());
+			room->Expire_GateProgressVote();
+			tests.Require(
+				!room->m_ArenaAssembly.Is_Counting(),
+				"Leader changes reset the exact Gate 3 countdown roster");
+			std::swap(room->m_PartyMembersByPartyId[77u].front(), room->m_PartyMembersByPartyId[77u].back());
+			CKoukuRaidChecks::Preserved2(tests, room, previousGate, previousEntities, previousPlayers);
+			CKoukuRaidChecks::Begin_Countdown(room);
+			room->m_iServerTick += 300u;
+			room->m_PartyMembersByPartyId[77u].push_back(count + 1u);
+			room->Expire_GateProgressVote();
+			tests.Require(
+				!room->m_ArenaAssembly.Is_Counting(),
+				"Membership changes cannot commit the previous countdown roster");
+			room->m_PartyMembersByPartyId[77u].pop_back();
+			CKoukuRaidChecks::Preserved2(tests, room, previousGate, previousEntities, previousPlayers);
+		}
+
+		CKoukuRaidChecks::Complete_Countdown(room);
+		tests.Require(
+			!room->m_GateProgress.iProposalId && room->m_GateProgress.iCurrentGate == 3u &&
+				!room->m_KoukuRaid.Is_Running(),
+			"Automatic non-raid entry targets Gate 3 after ten seconds without a proposal");
+
+		tests.Require(
+			(std::ranges::find(
+				 room->m_WorldEntities,
+				 "boss.koukusaydon.g3.saydon",
+				 &SERVER_WORLD_ENTITY::strPlacementId) != room->m_WorldEntities.end()),
+			"Prebuilt Gate 3 boss commits through the existing spawn consumer");
+
+		for (unsigned id = 1u; id <= count; ++id)
+		{
+			const auto& player = room->m_Players.at(id);
+			tests.Require(
+				std::abs(player.fPositionX + 2.45f) < .01f && std::abs(player.fPositionZ - 945.17f) < .01f,
+				"Every assembled party participant reaches the original Gate 3 combat spawn");
+		}
+
+		const auto& observer = room->m_Players.at(count + 1u);
+		tests.Require(
+			observer.fPositionX == previousPlayers.at(count + 1u).fPositionX &&
+				observer.fPositionZ == previousPlayers.at(count + 1u).fPositionZ,
+			"Unrelated room observer is never moved by automatic party entry");
+
+		const auto committedId = room->m_iNextNetEntityId;
+		CKoukuRaidChecks::Manual(wire, sequence, room);
+		room->Expire_GateProgressVote();
+		// 이미 전투 바닥에 진입한 뒤 같은 요청을 다시 보낸다.
+		// 중복 요청이 보스를 새로 시작시키지 않아야 진행 중인 회차가 유지된다.
+		tests.Require(
+			!room->m_GateProgress.iProposalId && room->m_iNextNetEntityId == committedId,
+			"A duplicate entry command from the combat floor cannot restart the boss");
+	}
+}
+
+NS_END

@@ -1,0 +1,36 @@
+#pragma once
+#include "Client_StdDefines.h"
+
+NS_BEGIN(Client)
+// 도구별 표시 상태와 단일 viewport 입력 소유자를 같은 index 집합으로 연결한다.
+enum class DEBUG_TOOL
+{
+	NONE,
+	MAP,
+	VALTAN_ACTION_WORKBENCH,
+	KOUKU_SAYDON_ACTION_WORKBENCH,
+	ANIMATION,
+	EFFECT,
+	// V2 문서와 미리보기 창은 기존 도구와 독립적으로 관리한다.
+	EFFECT_V2,
+	RENDERING,
+	UI,
+	BALANCE,
+	VALTAN_BOSS,
+	KOUKU_SAYDON_BOSS,
+	VALTAN_LOGIC_PATTERN,
+	CAMERA,
+	EQUIPMENT,
+	SEQUENCER,
+	SEQUENCER_BENCHMARK,
+	PROFILER,
+	WORLD_OBJECT,
+	WORLD_LEVEL,
+	WORLD_SCENE,
+	GUIDE_AI,
+	MAHARAKA_AI,
+	COLOSSEUM_AI,
+	EFFECT_COMPOSITION,
+	COUNT
+};
+NS_END

@@ -1,0 +1,112 @@
+#pragma once
+
+#include "Client_Defines.h"
+#include "Engine_Defines.h"
+#include "Network/PacketMessages.h"
+
+NS_BEGIN(Client)
+// SkillGroundTargetPreview.cpp의 CSkillGroundTargetPreview::Begin의 매개변수 형식으로 쓰인다.
+struct PLAYER_SKILL_TARGET_PREVIEW
+{
+	string strAssetId;
+	float fDiameter = 0.f;
+	float4_t vValidTint = {1.f, 1.f, 1.f, 1.f};
+	float4_t vInvalidTint = {1.f, 0.f, 0.f, 1.f};
+	/* The owning catalog records texture identity and presentation usage
+		 separately. A source-verified item texture can still use project composition;
+		 it does not imply restoration of the complete source particle material. */
+	string strAssetIdentityBasis;
+	string strUsageBasis;
+	string strSourceEvidence;
+};
+/* Read-only timing for one Server-owned comboStages row. The Client never
+		advances a combo from these values; authoring tools use them to reproduce
+		the same stage boundaries that the Server admits. */
+// PlayerSkillCatalog.cpp의 CPlayerSkillCatalog::Load에서 지역 선언에 쓰고, ReadComboStage에서 매개변수로 받는다.
+struct PLAYER_COMBO_STAGE_TIMING
+{
+	uint32_t iActionDurationMs = 0;
+	uint32_t iHitTimeMs = 0;
+	uint32_t iComboAdvanceMs = 0;
+	uint32_t iInputOpenMs = 0;
+	uint32_t iInputCloseMs = 0;
+};
+/* One row of Data/Balance/PlayerSkills.json with its damage rate already
+	resolved through Data/Balance/DamageProfiles.json.
+
+	Both the combat HUD and the input controller need this, so the parse lives
+	here instead of inside either consumer. The definition says what a skill is;
+	which quick slot a class has it on is the inputSlot field, and that pairing
+	moves to a loadout document once the skill window exists. */
+// PlayerController.cpp의 CPlayerController::Update에서 지역 선언에 쓰고, SkillGroundTargetPreview.cpp의 CSkillGroundTargetPreview::Begin에서 매개변수로 받는다.
+struct PLAYER_SKILL_DEFINITION
+{
+	LostArk::Shared::SKILL_ID iSkillId = LostArk::Shared::INVALID_SKILL_ID;
+	CHARACTER_CLASS_ID eCharacterClass = LostArk::Shared::CHARACTER_CLASS_ID::END;
+	string strInputSlot;
+	string strDisplayName;
+	string strActionId;
+	/* Optional admitted presentation asset. Empty means this skill has no
+		Effect fallback; animation cues may still provide timed Effects. */
+	string strEffectId;
+	uint32_t iCooldownMs = 0;
+	/* Percent of the caster's attack power, as authored: display damage is
+		attackPower x rate / 100 and only the server resolves the real number. */
+	uint32_t iDamageRatePercent = 0;
+	string strDamageProfileId;
+	uint32_t iAttackCoefficientBp = 0u, iDamageAddend = 0u;
+	/* Read-only combat traits. The Client may present them, but only the
+		Server uses them to resolve boss stagger, part damage, or counters. */
+	uint32_t iStaggerDamage = 0;
+	uint32_t iPartDamage = 0;
+	uint32_t iCounterPower = 0;
+	/* Official CostMp so the HUD can show a skill the server would refuse
+		to pay for. The server keeps its own copy from the bootstrap. */
+	uint32_t iResourceCost = 0;
+	/* Server-owned identity payment mirrored read-only so a two-step target
+		preview does not open for a cast the latest snapshot cannot afford. */
+	uint32_t iIdentityCost = 0;
+	float fMaximumRange = 0.f;
+	LostArk::Shared::SKILL_TARGET_INTENT_KIND eTargetIntent = LostArk::Shared::SKILL_TARGET_INTENT_KIND::AIM_POINT;
+	float fTargetMaximumRange = 0.f;
+	bool requiresWalkableTarget = false;
+	PLAYER_SKILL_TARGET_PREVIEW RangePreview;
+	PLAYER_SKILL_TARGET_PREVIEW TargetPreview;
+	LostArk::Shared::PLAYER_SKILL_KIND eSkillKind = LostArk::Shared::PLAYER_SKILL_KIND::ACTIVE;
+	LostArk::Shared::PLAYER_STANCE_ID eRequiredStance = LostArk::Shared::PLAYER_STANCE_ID::NONE;
+	LostArk::Shared::PLAYER_STANCE_ID eSetsStance = LostArk::Shared::PLAYER_STANCE_ID::NONE;
+	/* Presentation authoring maps one COMBO clip to each Server-owned stage.
+		ACTIVE skills therefore carry zero and COMBO skills carry 2..8. */
+	size_t iComboStageCount = 0;
+	vector<PLAYER_COMBO_STAGE_TIMING> ComboStages;
+};
+
+class CPlayerSkillCatalog final
+{
+public:
+	/* Reads both balance documents. On failure the previously loaded set is
+		kept and outStatus explains why, so a bad edit cannot empty a catalog that
+		a running level is already reading. */
+	// 대표 호출 위치 · Effect_Tool_DocumentIo.cpp의 CEffect_Tool::Refresh_AllEffects
+	static bool Load(string& outStatus);
+	// 대표 호출 위치 · PlayerSkillCatalog.cpp의 CPlayerSkillCatalog::Load
+	static void Apply_ServerNumericSnapshot(const vector<LostArk::Shared::BALANCE_NUMERIC_ENTRY>& entries);
+
+	static const vector<PLAYER_SKILL_DEFINITION>& Get_Skills();
+
+	/* The skill a class has on one quick slot, or nullptr when that class
+		leaves the slot empty. Slot names are the inputSlot strings in the balance
+		document, so a caller matches on "Q" or "ALT_V" rather than a key code.
+		While the replicated action is KNOCKDOWN the slot resolves to its STANDUP
+		skill instead of the normal one, mirroring the server's admission rule. */
+	// 대표 호출 위치 · PlayerController.cpp의 CPlayerController::Poll_SkillSlots (inputSlot에 slot.pInputSlot 전달)
+	static const PLAYER_SKILL_DEFINITION* Find_BySlot(
+		CHARACTER_CLASS_ID characterClass,
+		const string& inputSlot,
+		LostArk::Shared::PLAYER_STANCE_ID stance = LostArk::Shared::PLAYER_STANCE_ID::NONE,
+		bool isKnockedDown = false);
+
+	// 대표 호출 위치 · Character.cpp의 CCharacter::Load_ClipChains (skillId에 binding.iSkillId 전달)
+	static const PLAYER_SKILL_DEFINITION* Find_ById(LostArk::Shared::SKILL_ID skillId);
+};
+NS_END

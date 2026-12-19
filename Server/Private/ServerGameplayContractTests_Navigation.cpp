@@ -1,0 +1,1081 @@
+#include "ServerGameplayContractTests_Runner.h"
+#include "Server_Defines.h"
+#include "ServerGameplayContractTests.h"
+#include "GameRoom.h"
+#include "ClientSession.h"
+#include "Network/PacketReader.h"
+#include "PlayerSkillSystem.h"
+#include "ServerNavigation.h"
+#include "WorldBootstrap.h"
+#include "WorldDestructionBootstrapContractTests.h"
+#include <Windows.h>
+#include <process.h>
+#include <cstdlib>
+
+using namespace LostArk::Server;
+using namespace LostArk::Shared;
+
+NS_BEGIN(LostArk::Server)
+
+struct CServerGameplayContractRunner::CNavigationChecks final
+{
+	static bool Read_Latest(auto& room, auto& session, PLAYER_SNAPSHOT& snapshot)
+	{
+		room.Broadcast_WorldSnapshot();
+
+		if (session->m_OutboundFrames.empty())
+		{
+			return false;
+		}
+
+		const auto& bytes = session->m_OutboundFrames.back().Bytes;
+
+		if (bytes.size() <= PACKET_HEADER_BYTES)
+		{
+			return false;
+		}
+
+		CPacketReader reader{span<const uint8_t>{bytes}.subspan(PACKET_HEADER_BYTES)};
+		S2C_WORLD_SNAPSHOT decoded;
+
+		if (!Read_Message(reader, decoded) || reader.Get_RemainingSize() != 0u || decoded.Players.size() != 1u)
+		{
+			return false;
+		}
+
+		snapshot = decoded.Players.front();
+
+		return true;
+	}
+
+	static bool Compare_MovePath(auto first, auto last, auto other)
+	{
+
+		for (auto it = first; it != last; ++it, ++other)
+		{
+			const auto& left = *it;
+			const auto& right = *other;
+
+			if (!(left.x == right.x && left.y == right.y && left.z == right.z))
+			{
+				return false;
+			}
+		}
+
+		return true;
+	}
+
+	static auto Same_Movement(const SERVER_PLAYER& a, const SERVER_PLAYER& b)
+	{
+
+		return a.hasMoveGoal == b.hasMoveGoal && a.iMovePathIndex == b.iMovePathIndex &&
+			   a.fMoveRequestX == b.fMoveRequestX && a.fMoveRequestZ == b.fMoveRequestZ &&
+			   a.fMoveGoalX == b.fMoveGoalX && a.fMoveGoalZ == b.fMoveGoalZ && a.fPositionX == b.fPositionX &&
+			   a.fPositionY == b.fPositionY && a.fPositionZ == b.fPositionZ && a.isCombatReady == b.isCombatReady &&
+			   a.MovePath.size() == b.MovePath.size() &&
+			   CNavigationChecks::Compare_MovePath(a.MovePath.begin(), a.MovePath.end(), b.MovePath.begin());
+	}
+
+	static auto Has_Path(auto& bernNavigation, auto first, auto last)
+	{
+		if (first == last)
+		{
+			return last;
+		}
+
+		auto next = first;
+		++next;
+
+		for (auto it = first; next != last; ++it, ++next)
+		{
+			const auto& a = *it;
+			const auto& b = *next;
+
+			if (!bernNavigation.Is_HeightTransitionAllowed(a.y, b.y))
+			{
+				return it;
+			}
+		}
+
+		return last;
+	}
+
+	static bool Reaches_ExactGoal(
+		auto& landingsReady, auto& bernNavigation, const SERVER_NAV_POINT& from, const SERVER_NAV_POINT& goal)
+	{
+		vector<SERVER_NAV_POINT> path;
+
+		if (!landingsReady || !bernNavigation.Is_PointWalkableExact(goal.x, goal.z, goal.y) ||
+			!bernNavigation.Find_Path(from.x, from.z, goal.x, goal.z, path, from.y) || path.empty())
+		{
+			return false;
+		}
+
+		if (CNavigationChecks::Has_Path(bernNavigation, path.begin(), path.end()) != path.end())
+		{
+			return false;
+		}
+
+		bernNavigation.Smooth_Path(from.x, from.z, goal.x, goal.z, path, from.y);
+
+		return !path.empty() && std::hypot(path.back().x - goal.x, path.back().z - goal.z) < .001f &&
+			   std::abs(path.back().y - goal.y) <= .25f;
+	}
+
+	static auto Has_SouthPath(auto& bernNavigation, auto first, auto last)
+	{
+		if (first == last)
+		{
+			return last;
+		}
+
+		auto next = first;
+		++next;
+
+		for (auto it = first; next != last; ++it, ++next)
+		{
+			const auto& a = *it;
+			const auto& b = *next;
+
+			if (!bernNavigation.Is_HeightTransitionAllowed(a.y, b.y))
+			{
+				return it;
+			}
+		}
+
+		return last;
+	}
+
+	static auto Write_LosGrid(auto& invalidPolicyRoot, auto& losHeights)
+	{
+		ofstream grid(
+			invalidPolicyRoot / L"Navigation" / L"NAV_LOS_CONTRACT.navgrid",
+			std::ios::binary | std::ios::trunc);
+		const uint32_t width = 4u;
+		const uint32_t height = 4u;
+		const float cellSize = 1.f;
+		const float origin = 0.f;
+		const array<uint8_t, 16u> walkable{1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u};
+		grid.write(reinterpret_cast<const char*>(&width), sizeof(width));
+		grid.write(reinterpret_cast<const char*>(&height), sizeof(height));
+		grid.write(reinterpret_cast<const char*>(&cellSize), sizeof(cellSize));
+		grid.write(reinterpret_cast<const char*>(&origin), sizeof(origin));
+		grid.write(reinterpret_cast<const char*>(&origin), sizeof(origin));
+		grid.write(reinterpret_cast<const char*>(walkable.data()), walkable.size());
+		grid.write(
+			reinterpret_cast<const char*>(losHeights.data()),
+			static_cast<std::streamsize>(losHeights.size() * sizeof(float)));
+
+		return grid.good();
+	}
+
+	static auto Write_LosPolicy(auto& invalidPolicyRoot, const float maximumStep)
+	{
+		ofstream policy(
+			invalidPolicyRoot / L"Navigation" / L"NAV_LOS_CONTRACT.navpolicy",
+			std::ios::binary | std::ios::trunc);
+
+		policy << "LOSTARK_NAVIGATION_POLICY 1 \"NAV_LOS_CONTRACT\" " << maximumStep << '\n';
+
+		return policy.good();
+	}
+
+	static auto Write_RegionGrid(
+		auto& invalidPolicyRoot,
+		const wchar_t* gridStem,
+		const uint32_t width,
+		const uint32_t height,
+		const float cellSize,
+		const float originX,
+		const float originZ,
+		const float cellHeight)
+	{
+		ofstream grid(
+			invalidPolicyRoot / L"Navigation" / (wstring(gridStem) + L".navgrid"),
+			std::ios::binary | std::ios::trunc);
+
+		grid.write(reinterpret_cast<const char*>(&width), sizeof(width));
+		grid.write(reinterpret_cast<const char*>(&height), sizeof(height));
+		grid.write(reinterpret_cast<const char*>(&cellSize), sizeof(cellSize));
+		grid.write(reinterpret_cast<const char*>(&originX), sizeof(originX));
+		grid.write(reinterpret_cast<const char*>(&originZ), sizeof(originZ));
+
+		const size_t cellCount = static_cast<size_t>(width) * height;
+		const uint8_t walkable = 1u;
+
+		for (size_t index = 0u; index < cellCount; ++index)
+		{
+			grid.write(reinterpret_cast<const char*>(&walkable), sizeof(walkable));
+		}
+
+		for (size_t index = 0u; index < cellCount; ++index)
+		{
+			grid.write(reinterpret_cast<const char*>(&cellHeight), sizeof(cellHeight));
+		}
+
+		grid.close();
+
+		return grid.good();
+	}
+
+	static auto Write_RegionPolicy(
+		auto& invalidPolicyRoot, const wchar_t* gridStem, const char* gridId, const float stepHeight)
+	{
+		ofstream policy(
+			invalidPolicyRoot / L"Navigation" / (wstring(gridStem) + L".navpolicy"),
+			std::ios::binary | std::ios::trunc);
+
+		policy << "LOSTARK_NAVIGATION_POLICY 1 \"" << gridId << "\" " << stepHeight << '\n';
+		policy.close();
+
+		return policy.good();
+	}
+
+	static auto Write_RegionManifest(auto& invalidPolicyRoot, const char* text)
+	{
+		ofstream manifest(
+			invalidPolicyRoot / L"Navigation" / L"NAV_REGION_CONTRACT.navregions",
+			std::ios::binary | std::ios::trunc);
+
+		manifest << text;
+		manifest.close();
+
+		return manifest.good();
+	}
+
+	static auto Write_Layer(
+		auto& invalidPolicyRootContext,
+		const wchar_t* gridStem,
+		const char* gridId,
+		const float cellHeight,
+		const float step)
+	{
+		return CNavigationChecks::Write_RegionGrid(
+				   invalidPolicyRootContext,
+				   gridStem,
+				   4u,
+				   4u,
+				   0.5f,
+				   1.f,
+				   1.f,
+				   cellHeight) &&
+			   CNavigationChecks::Write_RegionPolicy(invalidPolicyRootContext, gridStem, gridId, step);
+	}
+
+	static auto Punch_GroundHole(auto& invalidPolicyRoot, const wchar_t* gridStem, const std::streamoff cellIndex)
+	{
+		fstream grid(
+			invalidPolicyRoot / L"Navigation" / (wstring(gridStem) + L".navgrid"),
+			std::ios::binary | std::ios::in | std::ios::out);
+		const char blocked = 0;
+		grid.seekp(20 + cellIndex);
+		grid.write(&blocked, 1);
+		grid.close();
+
+		return grid.good();
+	}
+
+	static auto Load_LayerPair(
+		auto& invalidPolicyRootContext,
+		const char* firstId,
+		const char* secondId,
+		const float step,
+		CServerNavigation& navigation)
+	{
+		const string stepText = std::to_string(step);
+		const string manifest = "LOSTARK_NAVGRID_REGIONS 1 \"NAV_REGION_CONTRACT\" 2\n"
+								"REGION \"" +
+								string(firstId) + "\" " + stepText +
+								"\n"
+								"REGION \"" +
+								string(secondId) + "\" " + stepText + "\n";
+
+		return CNavigationChecks::Write_RegionManifest(invalidPolicyRootContext, manifest.c_str()) &&
+			   navigation.Load("NAV_REGION_CONTRACT");
+	}
+
+	static auto Sample_LayerAt(
+		const CServerNavigation& navigation, const float x, const float z, const float hintY, SERVER_NAV_POINT& out)
+	{
+		return navigation.Sample_Position(x, z, out, hintY);
+	}
+
+	static auto Step_LayerFrom(
+		const CServerNavigation& navigation,
+		const float fromX,
+		const float fromZ,
+		const float toX,
+		const float toZ,
+		const float fromY,
+		SERVER_NAV_POINT& out)
+	{
+		return navigation.Resolve_TraversalStep(fromX, fromZ, toX, toZ, out, fromY);
+	}
+
+	static auto Path_LayerFrom(
+		const CServerNavigation& navigation,
+		const float startX,
+		const float startZ,
+		const float goalX,
+		const float goalZ,
+		const float startY,
+		vector<SERVER_NAV_POINT>& out)
+	{
+		return navigation.Find_Path(startX, startZ, goalX, goalZ, out, startY);
+	}
+
+	static auto Walkable_LayerAt(const CServerNavigation& navigation, const float x, const float z, const float hintY)
+	{
+		return navigation.Is_PointWalkableExact(x, z, hintY);
+	}
+
+	static auto Project_LayerAt(
+		const CServerNavigation& navigation, const float x, const float z, const float hintY, SERVER_NAV_POINT& out)
+	{
+		return navigation.Project_Point(x, z, out, hintY);
+	}
+
+	static auto Los_LayerFrom(
+		const CServerNavigation& navigation,
+		const float startX,
+		const float startZ,
+		const float endX,
+		const float endZ,
+		const float startY)
+	{
+		return navigation.Has_LineOfSight(startX, startZ, endX, endZ, startY);
+	}
+
+	static auto Layers_LoadWith(
+		auto& invalidPolicyRootContext, const float upperHeight, const float lowerHeight, const float step)
+	{
+		CServerNavigation navigation;
+
+		return CNavigationChecks::Write_Layer(
+				   invalidPolicyRootContext,
+				   L"NAV_REGION_CONTRACT.upper",
+				   "NAV_REGION_CONTRACT.upper",
+				   upperHeight,
+				   step) &&
+			   CNavigationChecks::Write_Layer(
+				   invalidPolicyRootContext,
+				   L"NAV_REGION_CONTRACT.lower",
+				   "NAV_REGION_CONTRACT.lower",
+				   lowerHeight,
+				   step) &&
+			   CNavigationChecks::Load_LayerPair(invalidPolicyRootContext, "upper", "lower", step, navigation);
+	}
+};
+
+using CNavigationChecks = CServerGameplayContractRunner::CNavigationChecks;
+
+// 검사 호출 · Run_ServerNavigationContractTests
+void CServerGameplayContractRunner::Run_MoveRetarget(TESTS& tests, const CServerNavigation& navigation)
+{
+	// Reuse the exact-cell blocker fixture through the real command and snapshot path.
+	auto roomStorage = make_unique<CGameRoom>(WORLD_ID::CHARACTER_SELECT_ARENA);
+	CGameRoom& room = *roomStorage;
+	tests.Require(room.Is_Ready(), "Prepare the real room for move-retarget admission");
+
+	if (!room.Is_Ready())
+	{
+		return;
+	}
+
+	room.m_ServerNavigation = navigation;
+	room.m_iServerTick = 100u;
+	room.m_WorldEntities.clear();
+	string collisionStatus;
+	const bool collisionReady = room.m_ServerCollisionSystem.Initialize({}, collisionStatus);
+	tests.Require(collisionReady, "Isolate navigation retargeting from unrelated world colliders");
+
+	if (!collisionReady)
+	{
+		return;
+	}
+
+	room.m_ServerCollisionSystem.Set_BlockingBodies({});
+	constexpr SESSION_ID sessionId = 88201u;
+	constexpr PLAYER_ID playerId = 88202u;
+	auto session = std::make_shared<CClientSession>(
+		sessionId,
+		INVALID_SOCKET,
+		CClientSession::FRAME_HANDLER{},
+		CClientSession::CLOSED_HANDLER{});
+
+	session->m_isSendRunning.store(true);
+	room.m_Sessions.emplace(sessionId, session);
+	room.m_PlayerIdBySessionId.emplace(sessionId, playerId);
+
+	for (const bool routed : {false, true})
+	{
+		SERVER_PLAYER player{};
+		player.eCharacterClass = CHARACTER_CLASS_ID::WARLORD;
+		player.eStance = PLAYER_STANCE_ID::WARLORD_DEFENSE;
+		player.iSessionId = sessionId;
+		player.iPlayerId = playerId;
+		player.iNetEntityId = playerId;
+		player.fPositionX = 0.25f;
+		player.fPositionY = 0.f;
+		player.fPositionZ = 1.751f;
+		room.m_Players.insert_or_assign(playerId, player);
+		SERVER_PLAYER& live = room.m_Players.at(playerId);
+		C2S_MOVE move{};
+		move.iClientSequence = 1u;
+		move.fGoalX = routed ? 1.751f : 0.25f;
+		move.fGoalZ = routed ? 0.25f : 3.5f;
+		room.Handle_Move(sessionId, move);
+
+		const bool admitted = live.hasMoveGoal && live.iLastMoveSequence == 1u &&
+							  (routed ? live.MovePath.size() >= 2u : live.MovePath.empty());
+
+		tests.Require(
+			admitted,
+			routed ? "Admit a routed move around the fixture blocker"
+				   : "Admit a direct move beside the fixture blocker");
+
+		if (!admitted)
+		{
+			continue;
+		}
+
+		const SERVER_PLAYER before = live;
+		move.iClientSequence = 2u;
+		move.fGoalX = 10000.f;
+		move.fGoalZ = 10000.f;
+		room.Handle_Move(sessionId, move);
+		tests.Require(
+			live.iLastMoveSequence == 2u && CNavigationChecks::Same_Movement(live, before),
+			routed ? "Reject an unreachable retarget without clearing the active route"
+				   : "Reject an unreachable retarget without stopping direct movement");
+
+		const SERVER_NAV_POINT waypoint =
+			before.MovePath.empty() ? SERVER_NAV_POINT{before.fMoveGoalX, before.fPositionY, before.fMoveGoalZ}
+									: before.MovePath[before.iMovePathIndex];
+		PLAYER_SNAPSHOT snapshot;
+		tests.Require(
+			CNavigationChecks::Read_Latest(room, session, snapshot) && snapshot.iLastProcessedMoveSequence == 2u &&
+				snapshot.canPredictMove && snapshot.hasMoveGoal && snapshot.fMoveWaypointX == waypoint.x &&
+				snapshot.fMoveWaypointY == waypoint.y && snapshot.fMoveWaypointZ == waypoint.z,
+			"The rejected command ACK retains the existing movement waypoint in the wire snapshot");
+		room.Update_Players(1.f / 30.f);
+		// 이동 중인 플레이어에게 거부될 새 목적지를 준 뒤 서버 이동을 한 번 더 진행한다.
+		// 이전 경로가 남아 실제 위치가 계속 변해야 거부가 이동 취소로 바뀌지 않는다.
+		tests.Require(
+			live.hasMoveGoal &&
+				std::hypot(live.fPositionX - before.fPositionX, live.fPositionZ - before.fPositionZ) > 0.001f,
+			"The real Server movement consumer continues after the rejected retarget");
+		move.iClientSequence = 3u;
+		move.fGoalX = routed ? 0.25f : 1.751f;
+		move.fGoalZ = routed ? 3.5f : 0.25f;
+		room.Handle_Move(sessionId, move);
+		tests.Require(
+			live.hasMoveGoal && live.iLastMoveSequence == 3u && live.fMoveRequestX == move.fGoalX &&
+				live.fMoveRequestZ == move.fGoalZ && CNavigationChecks::Read_Latest(room, session, snapshot) &&
+				snapshot.iLastProcessedMoveSequence == 3u && snapshot.hasMoveGoal,
+			"A later valid retarget replaces the preserved move and advances its snapshot ACK");
+	}
+
+	session->Request_Close();
+}
+
+// 검사 호출 · main(Main.cpp)
+int Run_ServerNavigationContractTests()
+{
+	TESTS tests;
+	CServerNavigation bernNavigation;
+	const bool loaded = bernNavigation.Load("LV_BER_BERNCASTLE");
+	tests.Require(
+		loaded && std::abs(bernNavigation.Get_MaximumTraversalStepHeight() - 1.f) < 0.001f &&
+			bernNavigation.Is_HeightTransitionAllowed(47.f, 47.9f) &&
+			!bernNavigation.Is_HeightTransitionAllowed(47.f, 53.f),
+		"Load Bern navigation with a one-metre deck-step guard");
+
+	// Bern squarehole routes must leave their exact authored landing, not a
+	// nearby projected island. Re-read published gameplay targets so a later
+	// legitimate placement edit is checked against its actual destination.
+	CWorldBootstrap bernWorld;
+	const bool worldLoaded = bernWorld.Load(WORLD_ID::BERN);
+	array<SERVER_NAV_POINT, 3> squareholes{};
+	bool landingsReady = loaded && worldLoaded;
+	const array<const char*, 3> squareholeIds{"squarehole.1", "squarehole.2", "squarehole.3"};
+
+	for (size_t index = 0; index < squareholes.size(); ++index)
+	{
+		const auto& placements = bernWorld.Get_Placements();
+		auto placement = placements.begin();
+
+		for (; placement != placements.end(); ++placement)
+		{
+			const auto& value = *placement;
+
+			if (value.strPlacementId == squareholeIds[index])
+			{
+				break;
+			}
+		}
+
+		bool ready = placement != placements.end();
+
+		if (ready)
+		{
+			auto action = placement->TriggerActions.begin();
+
+			for (; action != placement->TriggerActions.end(); ++action)
+			{
+				const auto& value = *action;
+
+				if (value.eKind == WORLD_TRIGGER_ACTION_KIND::MOVE_PLAYER)
+				{
+					break;
+				}
+			}
+
+			ready = action != placement->TriggerActions.end();
+
+			if (ready)
+			{
+				const SERVER_NAV_POINT target{action->fTargetX, action->fTargetY, action->fTargetZ};
+				ready = bernNavigation.Is_PointWalkableExact(target.x, target.z, target.y) &&
+						bernNavigation.Sample_Position(target.x, target.z, squareholes[index], target.y) &&
+						std::abs(squareholes[index].y - target.y) <= .25f;
+				squareholes[index].x = target.x;
+				squareholes[index].z = target.z;
+			}
+		}
+
+		std::cout << "[BernNavigation] landing=" << squareholeIds[index] << '\n';
+		tests.Require(
+			ready,
+			"The actual published Bern squarehole destination has exact ground at its authored height");
+		landingsReady = landingsReady && ready;
+	}
+
+	for (size_t from = 0; from < squareholes.size(); ++from)
+	{
+		for (size_t to = 0; to < squareholes.size(); ++to)
+		{
+			if (from == to)
+			{
+				continue;
+			}
+
+			std::cout << "[BernNavigation] from=" << squareholeIds[from] << " to=" << squareholeIds[to] << '\n';
+			tests.Require(
+				CNavigationChecks::Reaches_ExactGoal(landingsReady, bernNavigation, squareholes[from], squareholes[to]),
+				"Walk between the actual Bern squarehole districts in both directions without projection or a deck jump");
+		}
+	}
+
+	tests.Require(
+		CNavigationChecks::Reaches_ExactGoal(landingsReady, bernNavigation, squareholes[2], {52.25f, 42.24f, -84.75f}),
+		"Leave the crafting squarehole across the formerly missing Landscape cell without stopping one metre short");
+
+	SERVER_NAV_POINT lockedGround{};
+	SERVER_NAV_POINT sampledGround{};
+	const bool lockedWalkStep =
+		loaded && bernNavigation.Sample_Position(138.238007f, -110.188004f, sampledGround) &&
+		bernNavigation.Resolve_TraversalStep(138.238007f, -110.188004f, 138.300003f, -110.099998f, lockedGround);
+
+	tests.Require(
+		lockedWalkStep && std::abs(lockedGround.y - sampledGround.y) < 0.000001f,
+		"Lock a live Bern walk step to the destination navigation ground");
+
+	SERVER_NAV_POINT rejectedDeckJump{};
+	tests.Require(
+		loaded && !bernNavigation
+					   .Resolve_TraversalStep(125.238007f, -170.688004f, 125.238007f, -170.188004f, rejectedDeckJump),
+		"Reject the real Bern 17-metre adjacent deck jump at live movement time");
+
+	SERVER_NAV_POINT clampedDeckStep{125.238007f, 39.04832f, -170.688004f};
+	bool deckStepClamped = false;
+
+	if (loaded)
+	{
+		CPlayerSkillSystem::Clamp_StepToWalkable(
+			bernNavigation,
+			125.238007f,
+			-170.688004f,
+			125.238007f,
+			-170.188004f,
+			clampedDeckStep,
+			deckStepClamped);
+	}
+
+	tests.Require(
+		loaded && deckStepClamped && clampedDeckStep.y < 40.f && clampedDeckStep.z < -170.438004f,
+		"Clamp Bern skill and knockback movement before the upper deck");
+
+	vector<SERVER_NAV_POINT> stairPath;
+	const bool stairPathFound =
+		loaded && bernNavigation.Find_Path(137.586334f, -22.4640217f, 137.238007f, -116.688004f, stairPath);
+	bool transitionsSafe = stairPathFound && stairPath.size() > 100u;
+	float maximumPathStep = 0.f;
+
+	for (size_t index = 1u; index < stairPath.size(); ++index)
+	{
+		const float step = std::abs(stairPath[index].y - stairPath[index - 1u].y);
+		maximumPathStep = (std::max)(maximumPathStep, step);
+		transitionsSafe =
+			transitionsSafe && bernNavigation.Is_HeightTransitionAllowed(stairPath[index - 1u].y, stairPath[index].y);
+	}
+
+	tests.Require(
+		transitionsSafe && maximumPathStep <= 1.000001f && !stairPath.empty() && stairPath.back().y > 49.f &&
+			stairPath.back().y - stairPath.front().y > 6.f,
+		"Reach the Bern stairs without crossing an arch-roof height jump");
+
+	vector<SERVER_NAV_POINT> southPath;
+	SERVER_NAV_POINT southRidge{};
+	const bool southConnected =
+		loaded && bernNavigation.Find_Path(137.586334f, -22.4640217f, 137.162415f, -167.909286f, southPath);
+
+	tests.Require(
+		southConnected && !southPath.empty() && southPath.back().y > 53.f &&
+			bernNavigation.Sample_Position(137.238007f, -152.188004f, southRidge) &&
+			std::abs(southRidge.y - 50.5766411f) < 0.001f &&
+			CNavigationChecks::Has_SouthPath(bernNavigation, southPath.begin(), southPath.end()) == southPath.end(),
+		"Reach the south Bern NPC stairs on the installed STAIR02D floor while preserving the 1m guard");
+	SERVER_NAV_POINT firstRidge{};
+	SERVER_NAV_POINT secondRidge{};
+	SERVER_NAV_POINT thirdRidge{};
+	tests.Require(
+		loaded && bernNavigation.Sample_Position(138.238007f, -110.188004f, firstRidge) &&
+			bernNavigation.Sample_Position(138.238007f, -97.688004f, secondRidge) &&
+			bernNavigation.Sample_Position(137.738007f, -67.688004f, thirdRidge) && firstRidge.y < 48.f &&
+			secondRidge.y < 48.f && thirdRidge.y < 44.f,
+		"Publish all three repaired Bern corridor ridges on the ground deck");
+
+	namespace fs = std::filesystem;
+	vector<wchar_t> pathBuffer(32768u);
+	const DWORD configuredLength =
+		GetEnvironmentVariableW(L"LOSTARK_SERVER_DATA_ROOT", pathBuffer.data(), static_cast<DWORD>(pathBuffer.size()));
+	const bool hadConfiguredRoot = 0u != configuredLength && configuredLength < pathBuffer.size();
+	fs::path packagedDataRoot;
+
+	if (hadConfiguredRoot)
+	{
+		packagedDataRoot = fs::path(pathBuffer.data()).lexically_normal();
+	}
+	else
+	{
+		const DWORD moduleLength =
+			GetModuleFileNameW(nullptr, pathBuffer.data(), static_cast<DWORD>(pathBuffer.size()));
+
+		if (0u != moduleLength && moduleLength < pathBuffer.size())
+		{
+			packagedDataRoot = fs::path(pathBuffer.data()).parent_path().parent_path() / L"DataFiles";
+		}
+	}
+
+	const fs::path invalidPolicyRoot =
+		fs::temp_directory_path() / (L"LostArkNavigationPolicyContractTest-" + std::to_wstring(_getpid()));
+	error_code fixtureError;
+	fs::remove_all(invalidPolicyRoot, fixtureError);
+	fixtureError.clear();
+	fs::create_directories(invalidPolicyRoot / L"Navigation", fixtureError);
+
+	if (!fixtureError)
+	{
+		fs::copy_file(
+			packagedDataRoot / L"Navigation" / L"LV_BER_BERNCASTLE.navgrid",
+			invalidPolicyRoot / L"Navigation" / L"LV_BER_BERNCASTLE.navgrid",
+			fs::copy_options::overwrite_existing,
+			fixtureError);
+	}
+
+	if (!fixtureError)
+	{
+		ofstream invalidPolicy(
+			invalidPolicyRoot / L"Navigation" / L"LV_BER_BERNCASTLE.navpolicy",
+			std::ios::binary | std::ios::trunc);
+
+		invalidPolicy << "LOSTARK_NAVIGATION_POLICY 1 \"WRONG_AREA\" 1\n";
+
+		if (!invalidPolicy.good())
+		{
+			fixtureError = std::make_error_code(std::errc::io_error);
+		}
+	}
+
+	bool rejectedInvalidPolicyTransactionally = false;
+
+	if (!fixtureError && SetEnvironmentVariableW(L"LOSTARK_SERVER_DATA_ROOT", invalidPolicyRoot.c_str()))
+	{
+		CServerNavigation rejectedNavigation;
+		rejectedInvalidPolicyTransactionally =
+			!rejectedNavigation.Load("LV_BER_BERNCASTLE") && !rejectedNavigation.Is_Loaded();
+		SetEnvironmentVariableW(L"LOSTARK_SERVER_DATA_ROOT", hadConfiguredRoot ? pathBuffer.data() : nullptr);
+	}
+
+	// A sub-cell corner crossing can be shorter than any fixed LOS sampling
+	// interval. Reuse the navigation fixture directory for the exact cell walk.
+	array<float, 16u> losHeights{};
+	losHeights[15u] = 1.5f;
+
+	bool losFilesReady = !fixtureError && CNavigationChecks::Write_LosGrid(invalidPolicyRoot, losHeights) &&
+						 CNavigationChecks::Write_LosPolicy(invalidPolicyRoot, 1.f);
+
+	if (losFilesReady)
+	{
+		ofstream blockers(
+			invalidPolicyRoot / L"Navigation" / L"NAV_LOS_CONTRACT.navblockers",
+			std::ios::binary | std::ios::trunc);
+
+		blockers << "LOSTARK_NAVGRID_BLOCKERS 1 \"NAV_LOS_CONTRACT\" 4 4 1 0 0 2\n"
+					"REGION \"contract.wall\" \"contract.wall.open\" 0 1\n1 1\n"
+					"REGION \"contract.floor\" \"contract.floor.collapsed\" 1 1\n2 1\n";
+		losFilesReady = blockers.good();
+	}
+
+	CServerNavigation cornerNavigation;
+	const bool cornerLoaded = losFilesReady &&
+							  SetEnvironmentVariableW(L"LOSTARK_SERVER_DATA_ROOT", invalidPolicyRoot.c_str()) &&
+							  cornerNavigation.Load("NAV_LOS_CONTRACT");
+
+	tests.Require(cornerLoaded, "Load the exact-cell LOS contract fixture");
+	tests.Require(
+		cornerLoaded && !cornerNavigation.Has_LineOfSight(0.25f, 1.751f, 1.751f, 0.25f) &&
+			!cornerNavigation.Has_LineOfSight(1.751f, 0.25f, 0.25f, 1.751f) &&
+			!cornerNavigation.Has_LineOfSight(0.25f, 1.75f, 1.75f, 0.25f),
+		"Reject a clipped live-blocker corner and an exact diagonal corner in both directions");
+	tests.Require(
+		cornerLoaded && !cornerNavigation.Has_LineOfSight(2.f, 0.5f, 2.f, 2.5f) &&
+			!cornerNavigation.Has_LineOfSight(2.f, 2.5f, 2.f, 0.5f) &&
+			cornerNavigation.Has_LineOfSight(0.f, 0.5f, 0.f, 3.5f),
+		"Check both sides of an internal grid edge without rejecting the valid outer grid edge");
+	vector<SERVER_NAV_POINT> cornerPath;
+	bool cornerDetourSafe = cornerLoaded && cornerNavigation.Find_Path(0.25f, 1.751f, 1.751f, 0.25f, cornerPath);
+
+	if (cornerDetourSafe)
+	{
+		cornerNavigation.Smooth_Path(0.25f, 1.751f, 1.751f, 0.25f, cornerPath);
+		cornerDetourSafe = cornerPath.size() >= 2u;
+		float fromX = 0.25f;
+		float fromZ = 1.751f;
+
+		for (const SERVER_NAV_POINT& point : cornerPath)
+		{
+			cornerDetourSafe = cornerDetourSafe && cornerNavigation.Has_LineOfSight(fromX, fromZ, point.x, point.z);
+			fromX = point.x;
+			fromZ = point.z;
+		}
+	}
+
+	tests.Require(cornerDetourSafe, "Keep the A-star detour when smoothing would clip a blocked corner");
+
+	// Construct the room from packaged data; its navigation is replaced by this fixture.
+	const bool retargetRootReady = cornerDetourSafe && !packagedDataRoot.empty() &&
+								   SetEnvironmentVariableW(L"LOSTARK_SERVER_DATA_ROOT", packagedDataRoot.c_str());
+
+	tests.Require(retargetRootReady, "Restore packaged room data for move-retarget contracts");
+
+	if (retargetRootReady)
+	{
+		CServerGameplayContractRunner::Run_MoveRetarget(tests, cornerNavigation);
+	}
+
+	tests.Require(
+		SetEnvironmentVariableW(L"LOSTARK_SERVER_DATA_ROOT", invalidPolicyRoot.c_str()) != FALSE,
+		"Restore the isolated navigation fixture after move-retarget contracts");
+	SERVER_NAVIGATION_CONDITION_STAGE openedWall;
+	string losStatus;
+	const bool wallOpened =
+		cornerLoaded &&
+		cornerNavigation.Prepare_ConditionChanges({{"contract.wall.open", true}}, openedWall, losStatus);
+
+	if (wallOpened)
+	{
+		cornerNavigation.Commit_ConditionChanges(std::move(openedWall));
+	}
+
+	if (wallOpened)
+	{
+		cornerNavigation.Smooth_Path(0.25f, 1.751f, 1.751f, 0.25f, cornerPath);
+	}
+
+	tests.Require(
+		wallOpened && cornerPath.size() == 1u && cornerNavigation.Has_LineOfSight(0.25f, 1.751f, 1.751f, 0.25f) &&
+			cornerNavigation.Has_LineOfSight(2.f, 0.5f, 2.f, 2.5f),
+		"Allow the same corner and grid-edge shortcuts after the wall condition commits");
+	SERVER_NAVIGATION_CONDITION_STAGE collapsedFloor;
+	const bool floorCollapsed =
+		wallOpened && cornerNavigation.Set_VoidConditions({"contract.floor.collapsed"}, losStatus) &&
+		cornerNavigation.Prepare_ConditionChanges({{"contract.floor.collapsed", true}}, collapsedFloor, losStatus);
+
+	if (floorCollapsed)
+	{
+		cornerNavigation.Commit_ConditionChanges(std::move(collapsedFloor));
+	}
+
+	tests.Require(
+		floorCollapsed && !cornerNavigation.Has_LineOfSight(2.5f, 0.5f, 2.5f, 2.5f) &&
+			!cornerNavigation.Has_LineOfSight(2.5f, 1.5f, 2.5f, 1.5f) &&
+			cornerNavigation.Is_PointInVoidRegion(2.5f, 1.5f),
+		"Reject a committed floor void even when the wall has opened");
+	tests.Require(
+		cornerLoaded && !cornerNavigation.Has_LineOfSight(2.5f, 3.5f, 3.5f, 3.5f) &&
+			!cornerNavigation.Has_LineOfSight(0.5f, 0.5f, 4.f, 0.5f) &&
+			!cornerNavigation.Has_LineOfSight((numeric_limits<float>::quiet_NaN)(), 0.5f, 0.5f, 0.5f) &&
+			cornerNavigation.Has_LineOfSight(0.5f, 0.5f, 0.5f, 0.5f),
+		"Preserve the live deck-step guard, exact endpoint validation, and an open zero-length query");
+	CServerNavigation unrestrictedNavigation;
+	const bool unrestrictedLoaded = cornerLoaded && CNavigationChecks::Write_LosPolicy(invalidPolicyRoot, 0.f) &&
+									unrestrictedNavigation.Load("NAV_LOS_CONTRACT");
+
+	tests.Require(
+		unrestrictedLoaded && unrestrictedNavigation.Has_LineOfSight(2.5f, 3.5f, 3.5f, 3.5f),
+		"Preserve maps that deliberately disable the adjacent deck-step guard");
+	losHeights[15u] = 3.f;
+	CServerNavigation tallStepNavigation;
+	tests.Require(
+		unrestrictedLoaded && CNavigationChecks::Write_LosGrid(invalidPolicyRoot, losHeights) &&
+			tallStepNavigation.Load("NAV_LOS_CONTRACT") && !tallStepNavigation.Has_LineOfSight(2.5f, 3.5f, 3.5f, 3.5f),
+		"Retain the LOS height-interpolation limit when deck-step policy is disabled");
+
+	/* Detail regions: a finer grid nested inside an Area answers every query
+	   whose first point lies inside it, and the base grid answers the rest. */
+
+	const bool regionFixtureReady =
+		CNavigationChecks::Write_RegionGrid(invalidPolicyRoot, L"NAV_REGION_CONTRACT", 4u, 4u, 1.f, 0.f, 0.f, 0.f) &&
+		CNavigationChecks::Write_RegionPolicy(invalidPolicyRoot, L"NAV_REGION_CONTRACT", "NAV_REGION_CONTRACT", 1.f) &&
+		CNavigationChecks::Write_RegionGrid(
+			invalidPolicyRoot,
+			L"NAV_REGION_CONTRACT.fine",
+			4u,
+			4u,
+			0.5f,
+			1.f,
+			1.f,
+			2.f) &&
+		CNavigationChecks::Write_RegionPolicy(
+			invalidPolicyRoot,
+			L"NAV_REGION_CONTRACT.fine",
+			"NAV_REGION_CONTRACT.fine",
+			0.75f) &&
+		CNavigationChecks::Write_RegionManifest(
+			invalidPolicyRoot,
+			"LOSTARK_NAVGRID_REGIONS 1 \"NAV_REGION_CONTRACT\" 1\n"
+			"REGION \"fine\" 0.75\n");
+	CServerNavigation regionNavigation;
+	const bool regionLoaded = regionFixtureReady && regionNavigation.Load("NAV_REGION_CONTRACT");
+	tests.Require(
+		regionLoaded && 1u == regionNavigation.Get_RegionCount() &&
+			std::abs(regionNavigation.Get_CellSize() - 0.5f) < 0.000001f &&
+			std::abs(regionNavigation.Get_MaximumTraversalStepHeight() - 1.f) < 0.000001f,
+		"Load a detail region beside its base grid and report the finer cell size");
+	SERVER_NAV_POINT insideRegion{};
+	SERVER_NAV_POINT outsideRegion{};
+	tests.Require(
+		regionLoaded && regionNavigation.Sample_Position(1.25f, 1.25f, insideRegion) &&
+			std::abs(insideRegion.y - 2.f) < 0.000001f && regionNavigation.Sample_Position(0.5f, 0.5f, outsideRegion) &&
+			std::abs(outsideRegion.y) < 0.000001f,
+		"Answer a point inside the region from the region grid and the rest from the base grid");
+	vector<SERVER_NAV_POINT> regionPath;
+	bool regionPathStaysInside =
+		regionLoaded && regionNavigation.Find_Path(1.25f, 1.25f, 2.75f, 2.75f, regionPath) && !regionPath.empty();
+
+	for (const SERVER_NAV_POINT& point : regionPath)
+	{
+		regionPathStaysInside = regionPathStaysInside && std::abs(point.y - 2.f) < 0.000001f && point.x >= 1.f &&
+								point.x < 3.f && point.z >= 1.f && point.z < 3.f;
+	}
+
+	vector<SERVER_NAV_POINT> escapePath;
+	const bool regionPathCannotLeave =
+		regionLoaded && regionNavigation.Find_Path(1.25f, 1.25f, 0.5f, 0.5f, escapePath) &&
+		(escapePath.empty() || (escapePath.back().x >= 1.f && escapePath.back().z >= 1.f));
+
+	tests.Require(
+		regionPathStaysInside && regionPathCannotLeave,
+		"Path inside a region on its own cells and never walk out of it on foot");
+	CServerNavigation missingRegionNavigation;
+	tests.Require(
+		regionFixtureReady &&
+			CNavigationChecks::Write_RegionManifest(
+				invalidPolicyRoot,
+				"LOSTARK_NAVGRID_REGIONS 1 \"NAV_REGION_CONTRACT\" 1\n"
+				"REGION \"missing\" 0.75\n") &&
+			!missingRegionNavigation.Load("NAV_REGION_CONTRACT") && !missingRegionNavigation.Is_Loaded(),
+		"Reject a region manifest whose grid files are missing and leave nothing loaded");
+	CServerNavigation mismatchedStepNavigation;
+	tests.Require(
+		regionFixtureReady &&
+			CNavigationChecks::Write_RegionManifest(
+				invalidPolicyRoot,
+				"LOSTARK_NAVGRID_REGIONS 1 \"NAV_REGION_CONTRACT\" 1\n"
+				"REGION \"fine\" 0.5\n") &&
+			!mismatchedStepNavigation.Load("NAV_REGION_CONTRACT"),
+		"Reject a region whose manifest step differs from its published policy");
+	CServerNavigation overlappingNavigation;
+	tests.Require(
+		regionFixtureReady &&
+			CNavigationChecks::Write_RegionGrid(
+				invalidPolicyRoot,
+				L"NAV_REGION_CONTRACT.overlap",
+				4u,
+				4u,
+				0.5f,
+				2.f,
+				2.f,
+				2.f) &&
+			CNavigationChecks::Write_RegionPolicy(
+				invalidPolicyRoot,
+				L"NAV_REGION_CONTRACT.overlap",
+				"NAV_REGION_CONTRACT.overlap",
+				0.75f) &&
+			CNavigationChecks::Write_RegionManifest(
+				invalidPolicyRoot,
+				"LOSTARK_NAVGRID_REGIONS 1 \"NAV_REGION_CONTRACT\" 2\n"
+				"REGION \"fine\" 0.75\n"
+				"REGION \"overlap\" 0.75\n") &&
+			!overlappingNavigation.Load("NAV_REGION_CONTRACT"),
+		"Reject two regions whose footprints overlap");
+
+	/* Stacked height layers: two regions may share one XZ footprint, and the
+	   height hint of a query tells them apart. */
+
+	const bool layersReady = regionFixtureReady &&
+							 CNavigationChecks::Write_Layer(
+								 invalidPolicyRoot,
+								 L"NAV_REGION_CONTRACT.upper",
+								 "NAV_REGION_CONTRACT.upper",
+								 10.f,
+								 0.75f) &&
+							 CNavigationChecks::Write_Layer(
+								 invalidPolicyRoot,
+								 L"NAV_REGION_CONTRACT.lower",
+								 "NAV_REGION_CONTRACT.lower",
+								 2.f,
+								 0.75f);
+	CServerNavigation layeredNavigation;
+	const bool layersLoaded =
+		layersReady && CNavigationChecks::Load_LayerPair(invalidPolicyRoot, "upper", "lower", 0.75f, layeredNavigation);
+
+	tests.Require(
+		layersLoaded && 2u == layeredNavigation.Get_RegionCount(),
+		"Load two regions that share one XZ footprint as separate height layers");
+	SERVER_NAV_POINT upperGround{};
+	SERVER_NAV_POINT lowerGround{};
+	SERVER_NAV_POINT unhintedGround{};
+	tests.Require(
+		layersLoaded && CNavigationChecks::Sample_LayerAt(layeredNavigation, 1.25f, 1.25f, 10.3f, upperGround) &&
+			std::abs(upperGround.y - 10.f) < 0.000001f &&
+			CNavigationChecks::Sample_LayerAt(layeredNavigation, 1.25f, 1.25f, 1.7f, lowerGround) &&
+			std::abs(lowerGround.y - 2.f) < 0.000001f &&
+			layeredNavigation.Sample_Position(1.25f, 1.25f, unhintedGround) &&
+			std::abs(unhintedGround.y - 10.f) < 0.000001f,
+		"Answer a stacked query from the layer nearest its height hint, and from the first declared layer without one");
+	SERVER_NAV_POINT upperStep{};
+	SERVER_NAV_POINT lowerStep{};
+	tests.Require(
+		layersLoaded &&
+			CNavigationChecks::Step_LayerFrom(layeredNavigation, 1.25f, 1.25f, 1.75f, 1.25f, 10.f, upperStep) &&
+			std::abs(upperStep.y - 10.f) < 0.000001f &&
+			CNavigationChecks::Step_LayerFrom(layeredNavigation, 1.25f, 1.25f, 1.75f, 1.25f, 2.f, lowerStep) &&
+			std::abs(lowerStep.y - 2.f) < 0.000001f,
+		"Walk a live step on the layer that carries the mover's height");
+	vector<SERVER_NAV_POINT> upperPath;
+	vector<SERVER_NAV_POINT> lowerPath;
+	bool layerPathsStayPut =
+		layersLoaded &&
+		CNavigationChecks::Path_LayerFrom(layeredNavigation, 1.25f, 1.25f, 2.75f, 2.75f, 10.f, upperPath) &&
+		!upperPath.empty() &&
+		CNavigationChecks::Path_LayerFrom(layeredNavigation, 1.25f, 1.25f, 2.75f, 2.75f, 2.f, lowerPath) &&
+		!lowerPath.empty();
+
+	for (const SERVER_NAV_POINT& point : upperPath)
+	{
+		layerPathsStayPut = layerPathsStayPut && std::abs(point.y - 10.f) < 0.000001f;
+	}
+
+	for (const SERVER_NAV_POINT& point : lowerPath)
+	{
+		layerPathsStayPut = layerPathsStayPut && std::abs(point.y - 2.f) < 0.000001f;
+	}
+
+	tests.Require(layerPathsStayPut, "Path on the layer chosen by the start height and never hop to the other layer");
+	SERVER_NAV_POINT projectedLower{};
+	// 높이가 다른 바닥이 겹친 곳에서 높이 힌트로 레이어를 고른다.
+	// 투영·탐색·시야 검사가 모두 같은 층을 봐야 다른 층의 지형을 빌려 통과하지 않는다.
+	tests.Require(
+		layersLoaded && CNavigationChecks::Walkable_LayerAt(layeredNavigation, 1.25f, 1.25f, 10.f) &&
+			CNavigationChecks::Walkable_LayerAt(layeredNavigation, 1.25f, 1.25f, 2.f) &&
+			CNavigationChecks::Los_LayerFrom(layeredNavigation, 1.25f, 1.25f, 2.25f, 1.25f, 2.f) &&
+			CNavigationChecks::Project_LayerAt(layeredNavigation, 1.25f, 1.25f, 2.f, projectedLower) &&
+			std::abs(projectedLower.y - 2.f) < 0.000001f,
+		"Project, probe and sight-check on the layer chosen by the height hint");
+	CServerNavigation reversedLayers;
+	SERVER_NAV_POINT reversedUnhinted{};
+	SERVER_NAV_POINT reversedHinted{};
+	tests.Require(
+		layersReady && CNavigationChecks::Load_LayerPair(invalidPolicyRoot, "lower", "upper", 0.75f, reversedLayers) &&
+			reversedLayers.Sample_Position(1.25f, 1.25f, reversedUnhinted) &&
+			std::abs(reversedUnhinted.y - 2.f) < 0.000001f &&
+			CNavigationChecks::Sample_LayerAt(reversedLayers, 1.25f, 1.25f, 10.3f, reversedHinted) &&
+			std::abs(reversedHinted.y - 10.f) < 0.000001f,
+		"Keep manifest order as the only tie-break: reordering flips an unhinted query but never a hinted one");
+	CServerNavigation holeLayers;
+	SERVER_NAV_POINT holeFallback{};
+	SERVER_NAV_POINT holeSolid{};
+	tests.Require(
+		layersReady && CNavigationChecks::Punch_GroundHole(invalidPolicyRoot, L"NAV_REGION_CONTRACT.upper", 0) &&
+			CNavigationChecks::Load_LayerPair(invalidPolicyRoot, "upper", "lower", 0.75f, holeLayers) &&
+			CNavigationChecks::Sample_LayerAt(holeLayers, 1.25f, 1.25f, 10.3f, holeFallback) &&
+			std::abs(holeFallback.y - 2.f) < 0.000001f &&
+			CNavigationChecks::Sample_LayerAt(holeLayers, 1.75f, 1.25f, 10.3f, holeSolid) &&
+			std::abs(holeSolid.y - 10.f) < 0.000001f,
+		"Prefer the layer that has ground at the XZ over a nearer layer that has none");
+
+	tests.Require(
+		regionFixtureReady && !CNavigationChecks::Layers_LoadWith(invalidPolicyRoot, 3.f, 2.f, 0.75f) &&
+			!CNavigationChecks::Layers_LoadWith(invalidPolicyRoot, 3.9f, 2.f, 0.75f) &&
+			CNavigationChecks::Layers_LoadWith(invalidPolicyRoot, 4.f, 2.f, 0.75f),
+		"Reject stacked layers closer than 2 m and accept them from exactly 2 m");
+	tests.Require(
+		regionFixtureReady && !CNavigationChecks::Layers_LoadWith(invalidPolicyRoot, 4.5f, 2.f, 1.5f) &&
+			CNavigationChecks::Layers_LoadWith(invalidPolicyRoot, 5.f, 2.f, 1.5f),
+		"Scale the required layer separation to twice the larger step policy");
+	bool blockerFixtureReady = regionFixtureReady && CNavigationChecks::Write_RegionManifest(
+														 invalidPolicyRoot,
+														 "LOSTARK_NAVGRID_REGIONS 1 \"NAV_REGION_CONTRACT\" 1\n"
+														 "REGION \"fine\" 0.75\n");
+
+	if (blockerFixtureReady)
+	{
+		ofstream regionBlockers(
+			invalidPolicyRoot / L"Navigation" / L"NAV_REGION_CONTRACT.fine.navblockers",
+			std::ios::binary | std::ios::trunc);
+
+		regionBlockers << "LOSTARK_NAVGRID_BLOCKERS 1 \"NAV_REGION_CONTRACT.fine\" "
+						  "4 4 0.5 1 1 1\n"
+						  "REGION \"contract.region.wall\" "
+						  "\"contract.region.wall.open\" 0 1\n"
+						  "1 1\n";
+		regionBlockers.close();
+		blockerFixtureReady = regionBlockers.good();
+	}
+
+	CServerNavigation blockedRegionNavigation;
+	tests.Require(
+		blockerFixtureReady && !blockedRegionNavigation.Load("NAV_REGION_CONTRACT"),
+		"Reject runtime blockers declared inside a detail region");
+	error_code regionCleanupError;
+	fs::remove(invalidPolicyRoot / L"Navigation" / L"NAV_REGION_CONTRACT.fine.navblockers", regionCleanupError);
+	fs::remove(invalidPolicyRoot / L"Navigation" / L"NAV_REGION_CONTRACT.navregions", regionCleanupError);
+	CServerNavigation manifestlessNavigation;
+	tests.Require(
+		regionFixtureReady && manifestlessNavigation.Load("NAV_REGION_CONTRACT") &&
+			0u == manifestlessNavigation.Get_RegionCount() &&
+			std::abs(manifestlessNavigation.Get_CellSize() - 1.f) < 0.000001f,
+		"Load an Area without a region manifest exactly as before");
+	SetEnvironmentVariableW(L"LOSTARK_SERVER_DATA_ROOT", hadConfiguredRoot ? pathBuffer.data() : nullptr);
+	fs::remove_all(invalidPolicyRoot, fixtureError);
+	tests.Require(rejectedInvalidPolicyTransactionally, "Roll back Bern navigation when its runtime policy is invalid");
+
+	std::cout << "navigation failures : " << tests.failures << '\n';
+
+	return 0 == tests.failures ? 0 : 1;
+}
+
+NS_END

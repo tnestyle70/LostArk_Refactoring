@@ -1,0 +1,32 @@
+// 원형 경로에 장치 참조를 연결하고 기능 없는 기반 Component의 기본 성공 동작을 정의한다.
+#include "Component.h"
+#include "Engine_StdDefines.h"
+
+NS_BEGIN(Engine)
+// 파생 컴포넌트가 프로토타입을 만들 때 받은 장치·컨텍스트를 CPrototype의 공통 수명으로 넘긴다.
+// 호출 위치 · Collider.cpp의 CCollider::CCollider의 파생 생성자가 기반 CComponent를 초기화한다.
+CComponent::CComponent(ComPtr<ID3D11Device> pDevice, ComPtr<ID3D11DeviceContext> pContext)
+	: CPrototype{pDevice, pContext}
+{
+}
+
+// 게임 객체 또는 프로토타입 저장소의 마지막 소유권이 끝날 때 파생 컴포넌트에서 CPrototype까지 소멸이 이어진다.
+// 호출 위치 · Collider.cpp의 CCollider::CCollider가 생성하는 파생 객체의 수명이 끝날 때 기반 CComponent 소멸자가 이어서 실행된다.
+CComponent::~CComponent()
+{
+}
+
+// 기반 Component는 준비할 자원이 없다. 필요한 원형 자원은 파생 클래스가 준비한다.
+// 호출 위치 · RigidBody.cpp의 CRigidBody::Initialize_Prototype
+HRESULT CComponent::Initialize_Prototype()
+{
+	return S_OK;
+}
+
+// 기본 구현은 인자를 보관하지 않는다. 개별 초기화가 필요한 타입이 이 단계를 재정의한다.
+// 호출 위치 · RigidBody.cpp의 CRigidBody::Initialize
+HRESULT CComponent::Initialize(void* pArg)
+{
+	return S_OK;
+}
+NS_END

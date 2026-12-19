@@ -1,0 +1,350 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|Win32">
+      <Configuration>Debug</Configuration>
+      <Platform>Win32</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|Win32">
+      <Configuration>Release</Configuration>
+      <Platform>Win32</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Debug|x64">
+      <Configuration>Debug</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64">
+      <Configuration>Release</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="..\Public\ClientSession.h" />
+    <ClInclude Include="..\Public\GuideCatalog.h" />
+    <ClInclude Include="..\Public\GameRoom.h" />
+    <ClInclude Include="..\Public\RoomTickSchedule.h" />
+    <ClInclude Include="..\Public\RoomTickMetrics.h" />
+    <ClInclude Include="..\Public\ArenaAssemblyCountdown.h" />
+    <ClInclude Include="..\Public\IocpService.h" />
+    <ClInclude Include="..\Public\RoomCommand.h" />
+    <ClInclude Include="..\Public\Server_Defines.h" />
+    <ClInclude Include="..\Public\ServerApp.h" />
+    <ClInclude Include="..\Public\Session_Manager.h" />
+    <ClInclude Include="..\Public\Room_Manager.h" />
+    <ClInclude Include="..\Public\GameData_Manager.h" />
+    <ClInclude Include="..\Public\ServerIds.h" />
+    <ClInclude Include="..\Public\ServerPlayer.h" />
+    <ClInclude Include="..\Public\TcpListener.h" />
+    <ClInclude Include="..\Public\UdpListener.h" />
+    <ClInclude Include="..\Public\WinSockContext.h" />
+    <ClInclude Include="..\Public\ServerWorldEntity.h" />
+    <ClInclude Include="..\Public\WorldBootstrap.h" />
+    <ClInclude Include="..\Public\SpawnGroupBootstrap.h" />
+    <ClInclude Include="..\Public\SpawnGroupRuntime.h" />
+    <ClInclude Include="..\Public\MonsterBrain.h" />
+    <ClInclude Include="..\Public\NpcBehaviorRuntime.h" />
+    <ClInclude Include="..\Public\GameplayCatalog.h" />
+    <ClInclude Include="..\Public\ValtanDataFormat.h" />
+    <ClInclude Include="..\Public\KoukuSaydonDataFormat.h" />
+    <ClInclude Include="..\Public\GameplayCatalogGenerations.h" />
+    <ClInclude Include="..\Public\ServerBalanceNumericStore.h" />
+    <ClInclude Include="..\Public\BossCombatRuntime.h" />
+    <ClInclude Include="..\Public\CombatObjectRuntime.h" />
+    <ClInclude Include="..\Public\ServerCombatGeometry.h" />
+    <ClInclude Include="..\Public\ColosseumThreatAssessment.h" />
+    <ClInclude Include="..\Public\ServerCombatHitRuntime.h" />
+    <ClInclude Include="..\Public\PlayerSkillSystem.h" />
+    <ClInclude Include="..\Public\ColosseumCombatPolicy.h" />
+    <ClInclude Include="..\Public\ServerNavigation.h" />
+    <ClInclude Include="..\Public\ValtanBrain.h" />
+    <ClInclude Include="..\Public\ValtanNextPatternRuntime.h" />
+    <ClInclude Include="..\Public\KoukuSaydonBrain.h" />
+    <ClInclude Include="..\Public\KoukuRaidRuntime.h" />
+    <ClInclude Include="..\Public\KoukuMarioRuntime.h" />
+    <ClInclude Include="..\Public\KoukuRoomState.h" />
+    <ClInclude Include="..\Public\KoukuSaydonLogicRuntime.h" />
+    <ClInclude Include="..\Public\EstherSkillSystem.h" />
+    <ClInclude Include="..\Public\ServerTriggerSystem.h" />
+    <ClInclude Include="..\Public\ServerCollisionSystem.h" />
+    <ClInclude Include="..\Public\EncounterPropRuntime.h" />
+    <ClInclude Include="..\Public\WorldDestructionRuntime.h" />
+    <ClInclude Include="..\Public\WorldDestructionBootstrap.h" />
+    <ClInclude Include="..\Public\ItemCatalog.h" />
+    <ClInclude Include="..\Public\VehicleCatalog.h" />
+    <ClInclude Include="..\Public\HonorTitleCatalog.h" />
+    <ClInclude Include="..\Public\ValtanClearRewards.h" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="..\Private\ClientSession.cpp" />
+    <ClCompile Include="..\Private\ClientSession_Socket.cpp" />
+    <ClCompile Include="..\Private\ClientSession_Iocp.cpp" />
+    <ClCompile Include="..\Private\GuideCatalog.cpp" />
+    <ClCompile Include="..\Private\GameRoom_MaharakaAI.cpp" />
+    <ClCompile Include="..\Private\IocpService.cpp" />
+    <ClCompile Include="..\Private\GameRoom_Guide.cpp" />
+    <ClCompile Include="..\Private\GameRoom_Colosseum.cpp" />
+    <ClCompile Include="..\Private\GameRoom_GuideThreat.cpp" />
+    <ClCompile Include="..\Private\GameRoom.cpp" />
+    <ClCompile Include="..\Private\GameRoom_FixedTick.cpp" />
+    <ClCompile Include="..\Private\RoomTickSchedule.cpp" />
+    <ClCompile Include="..\Private\ArenaAssemblyCountdown.cpp" />
+    <ClCompile Include="..\Private\Main.cpp" />
+    <ClCompile Include="..\Private\ServerStartOptions.cpp" />
+    <ClInclude Include="..\Public\ServerStartOptions.h" />
+    <ClCompile Include="..\Private\ServerApp.cpp" />
+    <ClCompile Include="..\Private\ServerGameplayFile.cpp" />
+    <ClCompile Include="..\Private\GameData_Manager.cpp" />
+    <ClCompile Include="..\Private\GameData_Manager_Startup.cpp" />
+    <ClCompile Include="..\Private\GameData_Manager_Admission.cpp" />
+    <ClCompile Include="..\Private\Session_Manager.cpp" />
+    <ClCompile Include="..\Private\ServerPacketRouter.cpp" />
+    <ClCompile Include="..\Private\Room_Manager.cpp" />
+    <ClCompile Include="..\Private\Room_Manager_Transfers.cpp" />
+    <ClCompile Include="..\Private\GameData_Manager_Balance.cpp" />
+    <ClCompile Include="..\Private\UdpListener.cpp" />
+    <ClCompile Include="..\Private\WinSockContext.cpp" />
+    <ClCompile Include="..\Private\TcpListener.cpp" />
+    <ClCompile Include="..\Private\WorldBootstrap.cpp" />
+    <ClCompile Include="..\Private\SpawnGroupBootstrap.cpp" />
+    <ClCompile Include="..\Private\SpawnGroupRuntime.cpp" />
+    <ClCompile Include="..\Private\MonsterBrain.cpp" />
+    <ClCompile Include="..\Private\NpcBehaviorRuntime.cpp" />
+    <ClCompile Include="..\Private\GameplayCatalog.cpp" />
+    <ClCompile Include="..\Private\GameplayCatalog_Valtan.cpp" />
+    <ClCompile Include="..\Private\GameplayCatalog_KoukuSaydon.cpp" />
+    <ClCompile Include="..\Private\GameplayCatalog_Fields.cpp" />
+    <ClCompile Include="..\Private\GameplayCatalog_PatternFields.cpp" />
+    <ClCompile Include="..\Private\GameplayCatalog_PatternValidation.cpp" />
+    <ClCompile Include="..\Private\GameplayCatalog_NumericColumns.cpp" />
+    <ClCompile Include="..\Private\ServerBalanceNumericStore.cpp" />
+    <ClCompile Include="..\Private\BossCombatRuntime.cpp" />
+    <ClCompile Include="..\Private\CombatObjectRuntime.cpp" />
+    <ClCompile Include="..\Private\ServerCombatGeometry.cpp" />
+    <ClCompile Include="..\Private\ColosseumThreatAssessment.cpp" />
+    <ClCompile Include="..\Private\ServerCombatHitRuntime.cpp" />
+    <ClCompile Include="..\Private\PlayerSkillSystem.cpp" />
+    <ClCompile Include="..\Private\ServerNavigation.cpp" />
+    <ClCompile Include="..\Private\ValtanBrain.cpp" />
+    <ClCompile Include="..\Private\ValtanPatternClock.cpp" />
+    <ClCompile Include="..\Private\ValtanPatternTargets.cpp" />
+    <ClCompile Include="..\Private\ValtanPatternSelection.cpp" />
+    <ClCompile Include="..\Private\ValtanPatternStages.cpp" />
+    <ClCompile Include="..\Private\ValtanPatternHits.cpp" />
+    <ClCompile Include="..\Private\ValtanNextPatternRuntime.cpp" />
+    <ClCompile Include="..\Private\KoukuSaydonBrain.cpp" />
+    <ClCompile Include="..\Private\KoukuRaidRuntime.cpp" />
+    <ClCompile Include="..\Private\KoukuMarioRuntime.cpp" />
+    <ClCompile Include="..\Private\KoukuSaydonLogicRuntime.cpp" />
+    <ClCompile Include="..\Private\KoukuLogicRegion.cpp" />
+    <ClCompile Include="..\Private\KoukuBingoRuntime.cpp" />
+    <ClCompile Include="..\Private\KoukuCardMazeRuntime.cpp" />
+    <ClCompile Include="..\Private\EstherSkillSystem.cpp" />
+    <ClCompile Include="..\Private\ServerTriggerSystem.cpp" />
+    <ClCompile Include="..\Private\ServerCollisionSystem.cpp" />
+    <ClCompile Include="..\Private\EncounterPropRuntime.cpp" />
+    <ClCompile Include="..\Private\WorldDestructionRuntime.cpp" />
+    <ClCompile Include="..\Private\WorldDestructionBootstrap.cpp" />
+    <ClCompile Include="..\Private\ItemCatalog.cpp" />
+    <ClCompile Include="..\Private\VehicleCatalog.cpp" />
+    <ClCompile Include="..\Private\HonorTitleCatalog.cpp" />
+    <ClCompile Include="..\Private\ValtanClearRewards.cpp" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\Shared\Default\Shared.vcxproj">
+      <Project>{F4CCF815-6D51-412F-A76E-84D2F1D05571}</Project>
+    </ProjectReference>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <VCProjectVersion>17.0</VCProjectVersion>
+    <Keyword>Win32Proj</Keyword>
+    <ProjectGuid>{053788E7-C377-4811-8AFE-BC23D9BE4AE7}</ProjectGuid>
+    <RootNamespace>Server</RootNamespace>
+    <ProjectName>Server</ProjectName>
+    <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'" Label="Configuration">
+    <ConfigurationType>Application</ConfigurationType>
+    <UseDebugLibraries>true</UseDebugLibraries>
+    <PlatformToolset>v143</PlatformToolset>
+    <CharacterSet>Unicode</CharacterSet>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|Win32'" Label="Configuration">
+    <ConfigurationType>Application</ConfigurationType>
+    <UseDebugLibraries>false</UseDebugLibraries>
+    <PlatformToolset>v143</PlatformToolset>
+    <WholeProgramOptimization>true</WholeProgramOptimization>
+    <CharacterSet>Unicode</CharacterSet>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'" Label="Configuration">
+    <ConfigurationType>Application</ConfigurationType>
+    <UseDebugLibraries>true</UseDebugLibraries>
+    <PlatformToolset>v143</PlatformToolset>
+    <CharacterSet>Unicode</CharacterSet>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'" Label="Configuration">
+    <ConfigurationType>Application</ConfigurationType>
+    <UseDebugLibraries>false</UseDebugLibraries>
+    <PlatformToolset>v143</PlatformToolset>
+    <WholeProgramOptimization>true</WholeProgramOptimization>
+    <CharacterSet>Unicode</CharacterSet>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <ImportGroup Label="ExtensionSettings" />
+  <ImportGroup Label="Shared" />
+  <ImportGroup Label="PropertySheets" Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">
+    <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
+  </ImportGroup>
+  <ImportGroup Label="PropertySheets" Condition="'$(Configuration)|$(Platform)'=='Release|Win32'">
+    <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
+  </ImportGroup>
+  <ImportGroup Label="PropertySheets" Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
+    <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
+  </ImportGroup>
+  <ImportGroup Label="PropertySheets" Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
+    <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
+  </ImportGroup>
+  <PropertyGroup Label="UserMacros" />
+  <PropertyGroup>
+    <OutDir>$(ProjectDir)..\Bin\$(Configuration)\</OutDir>
+    <IntDir>$(ProjectDir)..\Intermediate\$(Platform)\$(Configuration)\</IntDir>
+    <TargetName>Server</TargetName>
+    <LocalDebuggerCommandArguments>--bind-address 0.0.0.0</LocalDebuggerCommandArguments>
+  </PropertyGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">
+    <ClCompile>
+      <WarningLevel>Level3</WarningLevel>
+      <SDLCheck>true</SDLCheck>
+      <PreprocessorDefinitions>WIN32;_DEBUG;_CONSOLE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <ConformanceMode>true</ConformanceMode>
+      <AdditionalIncludeDirectories>$(ProjectDir)..\Public;$(ProjectDir)..\..\Shared\Public;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <LanguageStandard>stdcpp20</LanguageStandard>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
+    </ClCompile>
+    <Link>
+      <SubSystem>Console</SubSystem>
+      <GenerateDebugInformation>true</GenerateDebugInformation>
+      <AdditionalDependencies>Ws2_32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|Win32'">
+    <ClCompile>
+      <WarningLevel>Level3</WarningLevel>
+      <FunctionLevelLinking>true</FunctionLevelLinking>
+      <IntrinsicFunctions>true</IntrinsicFunctions>
+      <SDLCheck>true</SDLCheck>
+      <PreprocessorDefinitions>WIN32;NDEBUG;_CONSOLE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <ConformanceMode>true</ConformanceMode>
+      <AdditionalIncludeDirectories>$(ProjectDir)..\Public;$(ProjectDir)..\..\Shared\Public;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <LanguageStandard>stdcpp20</LanguageStandard>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
+    </ClCompile>
+    <Link>
+      <SubSystem>Console</SubSystem>
+      <EnableCOMDATFolding>true</EnableCOMDATFolding>
+      <OptimizeReferences>true</OptimizeReferences>
+      <GenerateDebugInformation>true</GenerateDebugInformation>
+      <AdditionalDependencies>Ws2_32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
+    <ClCompile>
+      <WarningLevel>Level3</WarningLevel>
+      <SDLCheck>true</SDLCheck>
+      <PreprocessorDefinitions>_DEBUG;_CONSOLE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <ConformanceMode>true</ConformanceMode>
+      <AdditionalIncludeDirectories>$(ProjectDir)..\Public;$(ProjectDir)..\..\Shared\Public;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <LanguageStandard>stdcpp20</LanguageStandard>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <MultiProcessorCompilation>true</MultiProcessorCompilation>
+      <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
+    </ClCompile>
+    <Link>
+      <SubSystem>Console</SubSystem>
+      <GenerateDebugInformation>true</GenerateDebugInformation>
+      <AdditionalDependencies>Ws2_32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
+    <ClCompile>
+      <WarningLevel>Level3</WarningLevel>
+      <FunctionLevelLinking>true</FunctionLevelLinking>
+      <IntrinsicFunctions>true</IntrinsicFunctions>
+      <SDLCheck>true</SDLCheck>
+      <PreprocessorDefinitions>NDEBUG;_CONSOLE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <ConformanceMode>true</ConformanceMode>
+      <AdditionalIncludeDirectories>$(ProjectDir)..\Public;$(ProjectDir)..\..\Shared\Public;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <LanguageStandard>stdcpp20</LanguageStandard>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <MultiProcessorCompilation>true</MultiProcessorCompilation>
+      <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
+    </ClCompile>
+    <Link>
+      <SubSystem>Console</SubSystem>
+      <EnableCOMDATFolding>true</EnableCOMDATFolding>
+      <OptimizeReferences>true</OptimizeReferences>
+      <GenerateDebugInformation>true</GenerateDebugInformation>
+      <AdditionalDependencies>Ws2_32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+  </ItemDefinitionGroup>
+  <Target Name="PublishServerBuildDomains" BeforeTargets="ClCompile" Condition="'$(Platform)'=='x64' and '$(LostArkPublishRuntimeData)'=='true'">
+    <Exec Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(ProjectDir)..\..\Tools\Build\Invoke-BuildDomainOwner.ps1&quot; -Owner Server" />
+  </Target>
+  <Import Project="..\..\Tools\Build\CppCompilation.props" />
+  <ItemGroup>
+    <ClCompile Include="..\Private\Server_Pch.cpp">
+      <PrecompiledHeader Condition="'$(LostArkUsePch)'=='true' and '$(Platform)'=='x64'">Create</PrecompiledHeader>
+      <ExcludedFromBuild Condition="'$(LostArkUsePch)'!='true' or '$(Platform)'!='x64'">true</ExcludedFromBuild>
+    </ClCompile>
+    <ClInclude Include="..\..\Tools\Build\PCH.h" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <ImportGroup Label="ExtensionTargets" />
+  <ItemGroup>
+    <ClInclude Include="..\Private\GameRoom_Internal.h" />
+    <ClCompile Include="..\Private\GameRoom_CatalogGenerations.cpp" />
+    <ClCompile Include="..\Private\GameRoom_Admission.cpp" />
+    <ClCompile Include="..\Private\GameRoom_PlayerCommands.cpp" />
+    <ClCompile Include="..\Private\GameRoom_KoukuPlayerCommands.cpp" />
+    <ClCompile Include="..\Private\GameRoom_VehicleRiding.cpp" />
+    <ClCompile Include="..\Private\GameRoom_GateProgress.cpp" />
+    <ClCompile Include="..\Private\GameRoom_HonorTitle.cpp" />
+    <ClCompile Include="..\Private\GameRoom_Inventory.cpp" />
+    <ClCompile Include="..\Private\GameRoom_PartyWorld.cpp" />
+    <ClCompile Include="..\Private\GameRoom_KoukuSimulation.cpp" />
+    <ClCompile Include="..\Private\GameRoom_KoukuTest.cpp" />
+    <ClCompile Include="..\Private\GameRoom_ValtanTest.cpp" />
+    <ClCompile Include="..\Private\GameRoom_ValtanPatternPlayback.cpp" />
+    <ClCompile Include="..\Private\GameRoom_Replication.cpp" />
+    <ClCompile Include="..\Private\GameRoom_WorldEntities.cpp" />
+    <ClCompile Include="..\Private\GameRoom_BossStageActions.cpp" />
+    <ClCompile Include="..\Private\GameRoom_WorldDestruction.cpp" />
+    <ClCompile Include="..\Private\GameRoom_KoukuMiniGames.cpp" />
+    <ClCompile Include="..\Private\GameRoom_KoukuRaidFlow.cpp" />
+    <ClCompile Include="..\Private\GameRoom_PlayerSimulation.cpp" />
+    <ClCompile Include="..\Private\GameRoom_BossSimulation.cpp" />
+    <ClCompile Include="..\Private\GameRoom_WorldEntitySimulation.cpp" />
+    <ClCompile Include="..\Private\GameRoom_ValtanSimulation.cpp" />
+    <ClCompile Include="..\Private\GameRoom_ValtanGhost.cpp" />
+    <ClCompile Include="..\Private\GameRoom_KoukuTargeting.cpp" />
+    <ClCompile Include="..\Private\GameRoom_KoukuMechanics.cpp" />
+    <ClCompile Include="..\Private\GameRoom_Helpers.cpp" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="..\Private\ServerGameplayFile.h" />
+    <ClInclude Include="..\Private\ClientSessionSocket.h" />
+    <ClInclude Include="..\Private\GameplayBootstrapFields.h" />
+    <ClInclude Include="..\Private\GameplayPatternRules.h" />
+    <ClInclude Include="..\Private\GameplayNumericColumns.h" />
+    <ClInclude Include="..\Private\KoukuLogicRegion.h" />
+    <ClInclude Include="..\Private\ValtanPattern.h" />
+  </ItemGroup>
+  <!-- 진단은 같은 구성에서 방금 컴파일한 제품 오브젝트를 링크한다. 이전 빌드의 잔여 obj는 포함하지 않는다. -->
+  <Target Name="GetServerGameplayObjects" DependsOnTargets="ComputeCLOutputs" Returns="@(ServerGameplayObject)">
+    <ItemGroup>
+      <ServerGameplayObject Include="@(Obj->'%(FullPath)')" Condition="'%(Obj.LinkCompiled)' == 'true' and '%(Obj.Filename)' != 'Main' and '%(Obj.Filename)' != 'ServerStartOptions'" />
+    </ItemGroup>
+  </Target>
+</Project>

@@ -1,0 +1,141 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|Win32">
+      <Configuration>Debug</Configuration>
+      <Platform>Win32</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|Win32">
+      <Configuration>Release</Configuration>
+      <Platform>Win32</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Debug|x64">
+      <Configuration>Debug</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64">
+      <Configuration>Release</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{3F8F3793-5CA0-47D0-B395-8474FCA9028E}</ProjectGuid>
+    <Keyword>Win32Proj</Keyword>
+    <RootNamespace>ServerDiagnostics</RootNamespace>
+    <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Label="Configuration">
+    <ConfigurationType>Application</ConfigurationType>
+    <PlatformToolset>v143</PlatformToolset>
+    <CharacterSet>Unicode</CharacterSet>
+    <UseDebugLibraries Condition="'$(Configuration)' == 'Debug'">true</UseDebugLibraries>
+    <UseDebugLibraries Condition="'$(Configuration)' == 'Release'">false</UseDebugLibraries>
+    <WholeProgramOptimization Condition="'$(Configuration)' == 'Release'">true</WholeProgramOptimization>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <ImportGroup Label="PropertySheets">
+    <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
+  </ImportGroup>
+  <PropertyGroup>
+    <ServerDirectory>$(ProjectDir)..\..\..\Server\</ServerDirectory>
+    <OutDir>$(ServerDirectory)Bin\$(Configuration)\</OutDir>
+    <IntDir>$(ProjectDir)..\Intermediate\$(Platform)\$(Configuration)\</IntDir>
+    <LocalDebuggerWorkingDirectory>$(OutDir)</LocalDebuggerWorkingDirectory>
+    <LocalDebuggerCommandArguments>--kouku-raid-contract-test</LocalDebuggerCommandArguments>
+  </PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <WarningLevel>Level3</WarningLevel>
+      <SDLCheck>true</SDLCheck>
+      <ConformanceMode>true</ConformanceMode>
+      <LanguageStandard>stdcpp20</LanguageStandard>
+      <PreprocessorDefinitions Condition="'$(Configuration)' == 'Debug'">_DEBUG;_CONSOLE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions Condition="'$(Configuration)' == 'Release'">NDEBUG;_CONSOLE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <AdditionalIncludeDirectories>$(ServerDirectory)Public;$(ServerDirectory)Private;$(ProjectDir)..\..\..\Shared\Public;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalOptions>/bigobj /utf-8 %(AdditionalOptions)</AdditionalOptions>
+      <MultiProcessorCompilation Condition="'$(Platform)' == 'x64'">true</MultiProcessorCompilation>
+    </ClCompile>
+    <Link>
+      <SubSystem>Console</SubSystem>
+      <GenerateDebugInformation>true</GenerateDebugInformation>
+      <AdditionalDependencies>Ws2_32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+  </ItemDefinitionGroup>
+  <Import Project="..\..\..\Tools\Build\CppCompilation.props" />
+  <ItemGroup>
+    <ClInclude Include="..\..\Build\Tool_Defines.h" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="..\Private\ServerDiagnosticsPch.cpp">
+      <PrecompiledHeader Condition="'$(LostArkUsePch)' == 'true' and '$(Platform)' == 'x64'">Create</PrecompiledHeader>
+      <ExcludedFromBuild Condition="'$(LostArkUsePch)' != 'true' or '$(Platform)' != 'x64'">true</ExcludedFromBuild>
+    </ClCompile>
+    <ClCompile Include="..\Private\Main.cpp" />
+    <ClInclude Include="..\..\..\Server\Public\ServerGameplayContractTests.h" />
+    <ClInclude Include="..\..\..\Server\Public\WorldDestructionBootstrapContractTests.h" />
+    <ClCompile Include="..\..\..\Server\Private\ServerGameplayContractTests_MaharakaAI.cpp" />
+    <ClCompile Include="..\..\..\Server\Private\ServerGameplayContractTests_Guide.cpp" />
+    <ClCompile Include="..\..\..\Server\Private\ServerGameplayContractTests.cpp" />
+    <ClCompile Include="..\..\..\Server\Private\WorldDestructionBootstrapContractTests.cpp" />
+    <ClCompile Include="..\..\..\Server\Private\ServerGameplayContractTests_KoukuRaid.cpp" />
+    <ClInclude Include="..\..\..\Server\Private\ServerGameplayContractTests_Internal.h" />
+    <ClInclude Include="..\..\..\Server\Private\ServerGameplayContractTests_PinnedGenerationFixture.h" />
+    <ClCompile Include="..\..\..\Server\Private\ServerGameplayContractTests_Helpers.cpp" />
+    <ClCompile Include="..\..\..\Server\Private\ServerGameplayContractTests_KoukuLogic.cpp" />
+    <ClCompile Include="..\..\..\Server\Private\ServerGameplayContractTests_WorldPlayback.cpp" />
+    <ClCompile Include="..\..\..\Server\Private\ServerGameplayContractTests_DebugTeleport.cpp" />
+    <ClCompile Include="..\..\..\Server\Private\ServerGameplayContractTests_KoukuBundles.cpp" />
+    <ClCompile Include="..\..\..\Server\Private\ServerGameplayContractTests_KoukuProduct.cpp" />
+    <ClCompile Include="..\..\..\Server\Private\ServerGameplayContractTests_ValtanLifecycle.cpp" />
+    <ClCompile Include="..\..\..\Server\Private\ServerGameplayContractTests_ValtanPinnedGeneration.cpp" />
+    <ClCompile Include="..\..\..\Server\Private\ServerGameplayContractTests_ValtanRevision.cpp" />
+    <ClCompile Include="..\..\..\Server\Private\ServerGameplayContractTests_RevisionProtocol.cpp" />
+    <ClCompile Include="..\..\..\Server\Private\ServerGameplayContractTests_GenerationRetention.cpp" />
+    <ClCompile Include="..\..\..\Server\Private\ServerGameplayContractTests_SessionTransport.cpp" />
+    <ClCompile Include="..\..\..\Server\Private\ServerGameplayContractTests_RoomIngress.cpp" />
+    <ClCompile Include="..\..\..\Server\Private\ServerGameplayContractTests_CharacterAdmission.cpp" />
+    <ClCompile Include="..\..\..\Server\Private\ServerGameplayContractTests_GroundTarget.cpp" />
+    <ClCompile Include="..\..\..\Server\Private\ServerGameplayContractTests_PlayerCombos.cpp" />
+    <ClCompile Include="..\..\..\Server\Private\ServerGameplayContractTests_PlayerActions.cpp" />
+    <ClCompile Include="..\..\..\Server\Private\ServerGameplayContractTests_ValtanMechanicLedger.cpp" />
+    <ClCompile Include="..\..\..\Server\Private\ServerGameplayContractTests_ValtanSkyAxe.cpp" />
+    <ClCompile Include="..\..\..\Server\Private\ServerGameplayContractTests_ValtanTimelines.cpp" />
+    <ClCompile Include="..\..\..\Server\Private\ServerGameplayContractTests_WorldTriggers.cpp" />
+    <ClCompile Include="..\..\..\Server\Private\ServerGameplayContractTests_ColosseumCombat.cpp" />
+    <ClCompile Include="..\..\..\Server\Private\ServerGameplayContractTests_ColosseumMatch.cpp" />
+    <ClCompile Include="..\..\..\Server\Private\ServerGameplayContractTests_SkillStages.cpp" />
+    <ClCompile Include="..\..\..\Server\Private\ServerGameplayContractTests_SpawnGroups.cpp" />
+    <ClCompile Include="..\..\..\Server\Private\ServerGameplayContractTests_ValtanDash.cpp" />
+    <ClCompile Include="..\..\..\Server\Private\ServerGameplayContractTests_ValtanTest.cpp" />
+    <ClCompile Include="..\..\..\Server\Private\ServerGameplayContractTests_ValtanResetlessNext.cpp" />
+    <ClCompile Include="..\..\..\Server\Private\ServerGameplayContractTests_ValtanReleaseControl.cpp" />
+    <ClCompile Include="..\..\..\Server\Private\ServerGameplayContractTests_WorldDestruction.cpp" />
+    <ClInclude Include="..\..\..\Server\Private\ServerGameplayContractTests_Runner.h" />
+    <ClCompile Include="..\..\..\Server\Private\ServerGameplayContractTests_Runner.cpp" />
+    <ClCompile Include="..\..\..\Server\Private\ServerGameplayContractTests_KoukuOverlap.cpp" />
+    <ClCompile Include="..\..\..\Server\Private\ServerGameplayContractTests_CardMaze.cpp" />
+    <ClCompile Include="..\..\..\Server\Private\ServerGameplayContractTests_Bingo.cpp" />
+    <ClCompile Include="..\..\..\Server\Private\ServerGameplayContractTests_VehicleRiding.cpp" />
+    <ClCompile Include="..\..\..\Server\Private\ServerGameplayContractTests_KoukuSupportSurface.cpp" />
+    <ClCompile Include="..\..\..\Server\Private\ServerGameplayContractTests_Navigation.cpp" />
+    <ClInclude Include="..\..\..\Server\Private\ServerGameplayContractTests_PlayerSkillFixtures.h" />
+    <ClCompile Include="..\..\..\Server\Private\ServerGameplayContractTests_BattleItems.cpp" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\Server\Default\Server.vcxproj">
+      <Project>{053788E7-C377-4811-8AFE-BC23D9BE4AE7}</Project>
+      <LinkLibraryDependencies>false</LinkLibraryDependencies>
+      <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
+    </ProjectReference>
+    <ProjectReference Include="..\..\..\Shared\Default\Shared.vcxproj">
+      <Project>{F4CCF815-6D51-412F-A76E-84D2F1D05571}</Project>
+    </ProjectReference>
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <Target Name="UseServerGameplayObjects" BeforeTargets="ComputeLinkInputsFromProject" DependsOnTargets="ResolveProjectReferences">
+    <MSBuild Projects="$(ServerDirectory)Default\Server.vcxproj" Targets="GetServerGameplayObjects" Properties="Configuration=$(Configuration);Platform=$(Platform)">
+      <Output TaskParameter="TargetOutputs" ItemName="Object" />
+    </MSBuild>
+  </Target>
+</Project>

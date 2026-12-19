@@ -1,0 +1,2304 @@
+// 발탄 패턴 음향 cue를 원본·애니메이션과 대조하고 행 편집·직렬화·원자적 저장 및 읽기 revision 검증을 처리한다.
+
+#include "ValtanPatternSoundCueDocument.h"
+#include "Client_StdDefines.h"
+#include "Loading_BossValtanAnimationBinding.h"
+#include "ActionPresentationTimeline.h"
+#include "DataJson.h"
+#include "EncounterPatternReference.h"
+#include "ProjectDataRoot.h"
+#include "RuntimeAssetRoot.h"
+#include "SoundCueCatalog.h"
+#include "ValtanPatternTree.h"
+#include <bcrypt.h>
+#include <windows.h>
+#include <cctype>
+
+#pragma comment(lib, "bcrypt.lib")
+
+NS_BEGIN(ValtanPatternSoundCueDocumentDetail)
+constexpr string_view SCHEMA = "lostark.valtan-pattern-sound-cues";
+constexpr uint32_t FORMAT_VERSION = 1u;
+constexpr string_view OWNER_ARCHETYPE_ID = "BOSS_VALTAN";
+/* Data/Animation/Authored/Valtan/Valtan.patternsoundcues.json real cue count grew past the
+	old 512 cap (519 as of the animation-tool-presentation-parity content), which fail-closed the
+	entire document -- every Valtan pattern sound cue silently stopped playing at once instead of
+	just the cues past the limit. Raised with real headroom instead of matching the count exactly. */
+constexpr size_t MAX_CUE_COUNT = 1024u;
+constexpr wchar_t SOUND_AUTHORING_SAVE_MUTEX[] = L"Local\\LostArk.ValtanPatternSoundCueDocument.Save";
+constexpr uint64_t MAX_SOUND_SOURCE_BYTES = 512ull * 1024ull;
+
+// CValtanPatternSoundSourceReadAdmission::Acquire에서 참조하는 자료형이다.
+struct VALTAN_PATTERN_SOUND_SOURCE_READ_STATE final
+{
+	HANDLE Mutex = nullptr;
+	bool_t OwnsMutex = false;
+	HANDLE File = INVALID_HANDLE_VALUE;
+
+public:
+	// 객체의 수명이 끝날 때 File에 CloseHandle 적용, Mutex에 ReleaseMutex 적용, Mutex에 CloseHandle 적용으로 획득한 자원을 정리한다.
+	~VALTAN_PATTERN_SOUND_SOURCE_READ_STATE()
+	{
+		if (INVALID_HANDLE_VALUE != File)
+		{
+			CloseHandle(File);
+		}
+
+		// 판단 1. 소스 파일과 뮤텍스 핸들의 수명은 별도다. 이 읽기 세션이 실제 획득한 뮤텍스만 반납하고 열린 핸들은 각자
+		// 닫는다.
+		if (OwnsMutex && nullptr != Mutex)
+		{
+			ReleaseMutex(Mutex);
+		}
+
+		if (nullptr != Mutex)
+		{
+			CloseHandle(Mutex);
+		}
+	}
+};
+
+// 호출 위치 · CValtanPatternSoundSourceReadAdmission::Acquire
+// Staged의 값을 출력 참조 OutReceipt로 옮긴다.
+bool_t BuildSoundSourceReceipt(const string_view Bytes, VALTAN_PATTERN_SOUND_SOURCE_RECEIPT& OutReceipt)
+{
+	// 판단 1. 빈 값이나 상한을 벗어난 바이트는 사운드 원본 영수증이 될 수 없다. 전체 입력에 대한 해시를 얻은 경우에만
+	// 같은 원본인지 비교할 수 있다.
+	if (Bytes.empty() || Bytes.size() > MAX_SOUND_SOURCE_BYTES ||
+		Bytes.size() > static_cast<size_t>((numeric_limits<ULONG>::max)()))
+	{
+		return false;
+	}
+
+	BCRYPT_ALG_HANDLE Algorithm = nullptr;
+	BCRYPT_HASH_HANDLE Hash = nullptr;
+	DWORD ObjectBytes = 0u;
+	DWORD HashBytes = 0u;
+	DWORD Written = 0u;
+	vector<unsigned char> HashObject;
+	array<unsigned char, 32u> Digest{};
+	bool_t Succeeded = false;
+
+	// 허용 조건 1. SHA-256 제공자를 연 뒤에만 작업 버퍼와 실제 해시 길이를 조회한다. 길이가 고정 출력 버퍼와 같아야
+	// 해시 객체를 만든다.
+	// 허용 조건 2. 앞 호출이 실패하면 뒤 BCrypt 호출은 실행하지 않는다. 초기화만으로는 소스 영수증이 발급되지 않는다.
+	if (0 <= BCryptOpenAlgorithmProvider(&Algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0u) &&
+		0 <= BCryptGetProperty(
+				 Algorithm,
+				 BCRYPT_OBJECT_LENGTH,
+				 reinterpret_cast<PUCHAR>(&ObjectBytes),
+				 sizeof(ObjectBytes),
+				 &Written,
+				 0u) &&
+		0 <= BCryptGetProperty(
+				 Algorithm,
+				 BCRYPT_HASH_LENGTH,
+				 reinterpret_cast<PUCHAR>(&HashBytes),
+				 sizeof(HashBytes),
+				 &Written,
+				 0u) &&
+		HashBytes == Digest.size())
+	{
+		HashObject.resize(ObjectBytes);
+
+		// 허용 조건 1. 해시 객체 생성이 성공해야 현재 원본 바이트를 넣고, 바이트 입력이 끝나야 최종 다이제스트를 받는다.
+		// 허용 조건 2. 세 단계가 모두 성공한 경우에만 소문자 16진수 영수증을 만든다. 중간 실패 시 부분 해시를 원본 ID로
+		// 쓰지 않는다.
+		if (0 <= BCryptCreateHash(Algorithm, &Hash, HashObject.data(), ObjectBytes, nullptr, 0u, 0u) &&
+			0 <= BCryptHashData(
+					 Hash,
+					 reinterpret_cast<PUCHAR>(const_cast<char_t*>(Bytes.data())),
+					 static_cast<ULONG>(Bytes.size()),
+					 0u) &&
+			0 <= BCryptFinishHash(Hash, Digest.data(), HashBytes, 0u))
+		{
+			static constexpr char_t HEX[] = "0123456789abcdef";
+			VALTAN_PATTERN_SOUND_SOURCE_RECEIPT Staged;
+			Staged.strSha256.resize(Digest.size() * 2u);
+
+			for (size_t i = 0u; i < Digest.size(); ++i)
+			{
+				Staged.strSha256[i * 2u] = HEX[Digest[i] >> 4u];
+				Staged.strSha256[i * 2u + 1u] = HEX[Digest[i] & 0x0fu];
+			}
+
+			Staged.iBytes = static_cast<uint64_t>(Bytes.size());
+			OutReceipt = std::move(Staged);
+			Succeeded = true;
+		}
+	}
+
+	if (nullptr != Hash)
+	{
+		BCryptDestroyHash(Hash);
+	}
+
+	if (nullptr != Algorithm)
+	{
+		BCryptCloseAlgorithmProvider(Algorithm, 0u);
+	}
+
+	return Succeeded;
+}
+
+// 대표 호출 위치 · CValtanPatternSoundCueDocument::Parse_Text
+// 사운드 큐 JSON 객체의 실제 필드와 요구 목록을 비교한다.
+bool_t Is_ExactObject(const DATA_JSON_VALUE& Value, const initializer_list<const char_t*> Keys)
+{
+	if (!Value.Is_Object() || Value.Get_Object().size() != Keys.size())
+	{
+		return false;
+	}
+
+	return std::all_of(
+		Keys.begin(),
+		Keys.end(),
+		[&Value](const char_t* pKey)
+		{
+			return nullptr != Value.Find(pKey);
+		});
+}
+
+// 대표 호출 위치 · CValtanPatternSoundCueDocument::Add_AuthoringRow (Value에 Row.strPatternId 전달)
+// 사운드 큐와 발생원을 다시 찾을 stable ID가 허용된 형식인지 검사한다.
+bool_t Is_StableId(const string_view Value)
+{
+	return !Value.empty() && Value.size() <= 160u &&
+		   std::all_of(
+			   Value.begin(),
+			   Value.end(),
+			   [](const char_t Character)
+			   {
+				   const unsigned char Value = static_cast<unsigned char>(Character);
+
+				   return 0 != std::isalnum(Value) || Character == '_' || Character == '-' || Character == '.';
+			   });
+}
+
+// 대표 호출 위치 · CValtanPatternSoundCueDocument::Parse_Text (strOutValue에 Cue.strBindingId 전달)
+// 지정한 사운드 큐 필드를 문자열로 검증해 읽는다.
+bool_t Read_String(const DATA_JSON_VALUE& Parent, const char_t* pKey, string& strOutValue)
+{
+	const DATA_JSON_VALUE* pValue = Parent.Find(pKey);
+
+	// 판단 1. 뒤에서 Get_String로 같은 값을 읽으므로 여기서 pValue의 JSON 형식을 먼저 확인한다.
+	if (nullptr == pValue || !pValue->Is_String() || !Is_StableId(pValue->Get_String()))
+	{
+		return false;
+	}
+
+	strOutValue = pValue->Get_String();
+
+	return true;
+}
+
+// 대표 호출 위치 · CValtanPatternSoundCueDocument::Parse_Text
+// 개별 사운드 큐의 필수·선택 속성 구성이 지원 형태인지 검사한다.
+bool_t Is_ExactSoundCueObject(const DATA_JSON_VALUE& Value, const initializer_list<const char_t*> Keys)
+{
+	const size_t optionalCount =
+		(nullptr != Value.Find("playbackOffsetMs") ? 1u : 0u) + (nullptr != Value.Find("playbackDurationMs") ? 1u : 0u);
+
+	return Value.Is_Object() && Value.Get_Object().size() == Keys.size() + optionalCount &&
+		   std::all_of(
+			   Keys.begin(),
+			   Keys.end(),
+			   [&Value](const char_t* key)
+			   {
+				   return nullptr != Value.Find(key);
+			   });
+}
+
+// 대표 호출 위치 · CValtanPatternSoundCueDocument::Parse_Text (iOutValue에 Cue.iStartMs 전달)
+// 시간·순번 숫자가 부호 없는 정수로 표현 가능한지 확인해 출력한다.
+bool_t Read_Unsigned(const DATA_JSON_VALUE& Parent, const char_t* pKey, const uint32_t iMaximum, uint32_t& iOutValue)
+{
+	const DATA_JSON_VALUE* pValue = Parent.Find(pKey);
+
+	// 판단 1. 뒤에서 Get_Number로 같은 값을 읽으므로 여기서 pValue의 JSON 형식을 먼저 확인한다.
+	if (nullptr == pValue || !pValue->Is_Number())
+	{
+		return false;
+	}
+
+	const double Number = pValue->Get_Number();
+
+	// 판단 2. Number가 유한한 수인지 별도로 검사한다. NaN은 일반적인 최솟값·최댓값 비교로 걸러지지 않는다.
+	if (!std::isfinite(Number) || Number < 0.0 || Number > static_cast<double>(iMaximum) ||
+		std::floor(Number) != Number)
+	{
+		return false;
+	}
+
+	iOutValue = static_cast<uint32_t>(Number);
+
+	return true;
+}
+
+// 대표 호출 위치 · CValtanPatternSoundCueDocument::Parse_Text (eOutPolicy에 Cue.eRepeatPolicy 전달)
+// 사운드 큐의 반복 정책 문자열을 재생에서 사용할 종류로 해석한다.
+bool_t Read_RepeatPolicy(const DATA_JSON_VALUE& Parent, VALTAN_PATTERN_SOUND_REPEAT_POLICY& eOutPolicy)
+{
+	const DATA_JSON_VALUE* pValue = Parent.Find("repeatPolicy");
+
+	// 판단 1. 뒤에서 Get_String로 같은 값을 읽으므로 여기서 pValue의 JSON 형식을 먼저 확인한다.
+	if (nullptr == pValue || !pValue->Is_String())
+	{
+		return false;
+	}
+
+	if ("once" == pValue->Get_String())
+	{
+		eOutPolicy = VALTAN_PATTERN_SOUND_REPEAT_POLICY::ONCE;
+	}
+	else if ("each_loop" == pValue->Get_String())
+	{
+		eOutPolicy = VALTAN_PATTERN_SOUND_REPEAT_POLICY::EACH_LOOP;
+	}
+	else
+	{
+		return false;
+	}
+
+	return true;
+}
+
+// 대표 호출 위치 · CValtanPatternSoundCueDocument::Save_Atomic
+// CProjectDataRoot::Resolve에 처리를 맡기고 그 반환값을 호출자에게 전달한다.
+std::filesystem::path Resolve_EncounterPath()
+{
+	return CProjectDataRoot::Resolve(std::filesystem::path(L"Encounters") / L"Valtan" / L"ValtanEncounter.json");
+}
+
+// 대표 호출 위치 · CValtanPatternSoundCueDocument::Load_Source
+// 사운드 큐가 참조할 전투 패턴·단계의 기준 정의를 읽는다.
+bool_t Load_EncounterReference(CEncounterPatternReference& OutEncounter, string& strOutStatus)
+{
+	return OutEncounter.Load(Resolve_EncounterPath(), strOutStatus);
+}
+
+// 대표 호출 위치 · CValtanPatternSoundCueDocument::Save_Atomic
+// Staged의 값을 출력 참조 OutBindings로 옮긴다.
+bool_t Parse_AnimationBindings(
+	const string_view Text, BOSS_PATTERN_ANIMATION_BINDING_DOCUMENT& OutBindings, string& strOutStatus)
+{
+	BOSS_PATTERN_ANIMATION_BINDING_DOCUMENT Staged;
+
+	if (!CValtanPatternAnimationBindingDocument::Parse_Text(Text, Staged, strOutStatus))
+	{
+		return false;
+	}
+
+	vector<string> DeclaredClips;
+
+	// 판단 1. DeclaredClips에 넣을 값은 Staged.Bindings의 각 항목에서 가져온다.
+	for (const BOSS_PATTERN_ANIMATION_BINDING& Binding : Staged.Bindings)
+	{
+		// 판단 1-1. DeclaredClips에 넣을 값은 Binding.Clips의 각 항목에서 가져온다.
+		for (const BOSS_PATTERN_ANIMATION_CLIP& Clip : Binding.Clips)
+		{
+			DeclaredClips.push_back(Clip.strClipName);
+		}
+	}
+
+	if (!CValtanPatternAnimationBindingDocument::Validate(Staged, OWNER_ARCHETYPE_ID, DeclaredClips, strOutStatus))
+	{
+		return false;
+	}
+
+	OutBindings = std::move(Staged);
+
+	return true;
+}
+
+// 대표 호출 위치 · CValtanPatternSoundCueDocument::Load_Source
+// 사운드 큐의 클립 occurrence가 실제 애니메이션에 연결되는 바인딩을 읽는다.
+bool_t Load_AnimationBindings(BOSS_PATTERN_ANIMATION_BINDING_DOCUMENT& OutBindings, string& strOutStatus)
+{
+	const std::filesystem::path Path = CValtanPatternAnimationBindingDocument::Resolve_Path("Valtan");
+	ifstream Input(Path, std::ios::binary);
+
+	if (Path.empty() || !Input)
+	{
+		strOutStatus = "Missing Valtan pattern animation binding document: " + Path.string();
+		return false;
+	}
+
+	const string Text{std::istreambuf_iterator<char>(Input), std::istreambuf_iterator<char>()};
+
+	return Parse_AnimationBindings(Text, OutBindings, strOutStatus);
+}
+
+// 대표 호출 위치 · CValtanPatternSoundCueDocument::Parse_Text (ActionId에 Cue.strActionId 전달)
+// Document.Bindings에서 strActionId 값이 ActionId와 일치하는 항목을 찾는다. 검색 결과가 없으면 nullptr를 반환한다.
+const BOSS_PATTERN_ANIMATION_BINDING* Find_ActionBinding(
+	const BOSS_PATTERN_ANIMATION_BINDING_DOCUMENT& Document, const string_view ActionId)
+{
+	const auto Found = std::find_if(
+		Document.Bindings.begin(),
+		Document.Bindings.end(),
+		[ActionId](const BOSS_PATTERN_ANIMATION_BINDING& Binding)
+		{
+			return Binding.strActionId == ActionId;
+		});
+
+	return Document.Bindings.end() == Found ? nullptr : &*Found;
+}
+
+// 호출 위치 · CValtanPatternSoundCueDocument::Parse_Text (ClipOccurrenceId에 Cue.strClipOccurrenceId 전달)
+// Binding.Clips에서 strClipOccurrenceId 값이 ClipOccurrenceId와 일치하는 항목을 찾는다. 검색 결과가 없으면 nullptr를 반환한다.
+const BOSS_PATTERN_ANIMATION_CLIP* Find_ClipOccurrence(
+	const BOSS_PATTERN_ANIMATION_BINDING& Binding, const string_view ClipOccurrenceId)
+{
+	const auto Found = std::find_if(
+		Binding.Clips.begin(),
+		Binding.Clips.end(),
+		[ClipOccurrenceId](const BOSS_PATTERN_ANIMATION_CLIP& Clip)
+		{
+			return Clip.strClipOccurrenceId == ClipOccurrenceId;
+		});
+
+	return Binding.Clips.end() == Found ? nullptr : &*Found;
+}
+
+// 대표 호출 위치 · CValtanPatternSoundCueDocument::Save_Atomic
+// 지정한 사운드 저작 파일의 전체 바이트를 읽어 문서 파서나 revision 검사에 전달한다.
+bool_t Read_File(const std::filesystem::path& Path, string& strOutText)
+{
+	ifstream Input(Path, std::ios::binary);
+
+	if (Path.empty() || !Input)
+	{
+		return false;
+	}
+
+	strOutText.assign(std::istreambuf_iterator<char>(Input), std::istreambuf_iterator<char>());
+
+	return !Input.bad();
+}
+
+// 대표 호출 위치 · CValtanPatternSoundCueDocument::Parse_Text
+// Value의 "playbackOffsetMs", "playbackDurationMs" 필드를 읽는다.
+bool_t Read_PlaybackRange(const DATA_JSON_VALUE& Value, VALTAN_PATTERN_SOUND_CUE& Cue)
+{
+	Cue.bHasPlaybackOffset = nullptr != Value.Find("playbackOffsetMs");
+	Cue.bHasPlaybackDuration = nullptr != Value.Find("playbackDurationMs");
+
+	return (!Cue.bHasPlaybackOffset || Read_Unsigned(Value, "playbackOffsetMs", 600000u, Cue.iPlaybackOffsetMs)) &&
+		   (!Cue.bHasPlaybackDuration ||
+			(Read_Unsigned(Value, "playbackDurationMs", 600000u, Cue.iPlaybackDurationMs) &&
+			 Cue.iPlaybackDurationMs > 0u));
+}
+
+// 대표 호출 위치 · CValtanPatternSoundCueDocument::Save_Atomic (반환값을 Serialized에 저장)
+// 사운드 큐와 원본 바인딩 정보를 저장용 JSON 텍스트로 구성한다.
+string Serialize_Document(const VALTAN_PATTERN_SOUND_CUE_DOCUMENT& Document)
+{
+	ostringstream Output;
+	Output << "{\n"
+			  "  \"schema\": \"lostark.valtan-pattern-sound-cues\",\n"
+			  "  \"formatVersion\": 1,\n"
+			  "  \"ownerArchetypeId\": \""
+		   << CDataJson::Escape(Document.strOwnerArchetypeId) << "\",\n  \"cues\": [\n";
+
+	// 판단 1. 재생 오프셋과 지속 시간은 각각 명시된 경우에만 ms 필드로 쓴다. 값 0을 명시한 경우와 기본 동작을 위해
+	// 필드를 생략한 경우를 구별한다.
+	for (size_t i = 0u; i < Document.Cues.size(); ++i)
+	{
+		const VALTAN_PATTERN_SOUND_CUE& Cue = Document.Cues[i];
+		Output << "    {\n"
+				  "      \"bindingId\": \""
+			   << CDataJson::Escape(Cue.strBindingId)
+			   << "\",\n"
+				  "      \"occurrenceId\": \""
+			   << CDataJson::Escape(Cue.strOccurrenceId)
+			   << "\",\n"
+				  "      \"patternId\": \""
+			   << CDataJson::Escape(Cue.strPatternId)
+			   << "\",\n"
+				  "      \"stageId\": \""
+			   << CDataJson::Escape(Cue.strStageId)
+			   << "\",\n"
+				  "      \"actionId\": \""
+			   << CDataJson::Escape(Cue.strActionId)
+			   << "\",\n"
+				  "      \"clipOccurrenceId\": \""
+			   << CDataJson::Escape(Cue.strClipOccurrenceId)
+			   << "\",\n"
+				  "      \"soundBank\": \""
+			   << CDataJson::Escape(Cue.strSoundBank)
+			   << "\",\n"
+				  "      \"soundEvent\": \""
+			   << CDataJson::Escape(Cue.strSoundEvent)
+			   << "\",\n"
+				  "      \"repeatPolicy\": \""
+			   << (VALTAN_PATTERN_SOUND_REPEAT_POLICY::EACH_LOOP == Cue.eRepeatPolicy ? "each_loop" : "once")
+			   << "\",\n"
+				  "      \"startMs\": "
+			   << Cue.iStartMs;
+
+		if (Cue.bHasPlaybackOffset)
+		{
+			Output << ",\n      \"playbackOffsetMs\": " << Cue.iPlaybackOffsetMs;
+		}
+
+		if (Cue.bHasPlaybackDuration)
+		{
+			Output << ",\n      \"playbackDurationMs\": " << Cue.iPlaybackDurationMs;
+		}
+
+		Output << "\n    }";
+
+		if (i + 1u != Document.Cues.size())
+		{
+			Output << ',';
+		}
+
+		Output << '\n';
+	}
+
+	Output << "  ]\n}\n";
+
+	return Output.str();
+}
+
+// 대표 호출 위치 · ValtanPatternSoundCueDocumentDetail::Parse_AuthoringText
+// 문서가 단계·클립에 선언한 사운드 큐의 수를 집계한다.
+bool_t Count_DeclaredCues(const string_view Text, size_t& iOutCount)
+{
+	DATA_JSON_VALUE Root;
+	string ParseError;
+	DATA_JSON_PARSE_LIMITS Limits{};
+	Limits.iMaximumBytes = 512u * 1024u;
+	Limits.iMaximumDepth = 8u;
+	Limits.iMaximumValues = 8192u;
+
+	if (!CDataJson::Parse(Text, Root, ParseError, Limits))
+	{
+		return false;
+	}
+
+	const DATA_JSON_VALUE* pCues = Root.Find("cues");
+
+	// 판단 1. 뒤에서 Get_Array로 같은 값을 읽으므로 여기서 pCues의 JSON 형식을 먼저 확인한다.
+	if (nullptr == pCues || !pCues->Is_Array())
+	{
+		return false;
+	}
+
+	iOutCount = pCues->Get_Array().size();
+
+	return true;
+}
+
+// 호출 위치 · ValtanPatternSoundCueDocumentDetail::Validate_CatalogAssets
+// 사운드 리소스 참조가 지원되는 에셋 ID 표기인지 검사한다.
+bool_t Is_ValidSoundAssetId(const string_view AssetId)
+{
+	// 판단 1. Sound/ 아래에서 자원을 찾으므로 각 경로 성분은 비어 있을 수 없고 상위 디렉터리를 가리켜서도 안
+	// 된다. 실제 파일 조회 전에 경로 계약부터 검증한다.
+	if (!AssetId.starts_with("Sound/") || !AssetId.ends_with(".wav") || string_view::npos != AssetId.find('\\') ||
+		string_view::npos != AssetId.find(':'))
+	{
+		return false;
+	}
+
+	size_t Begin = 0u;
+
+	while (Begin <= AssetId.size())
+	{
+		const size_t End = AssetId.find('/', Begin);
+		const string_view Component =
+			AssetId.substr(Begin, string_view::npos == End ? AssetId.size() - Begin : End - Begin);
+
+		if (Component.empty() || "." == Component || ".." == Component)
+		{
+			return false;
+		}
+
+		if (string_view::npos == End)
+		{
+			break;
+		}
+
+		Begin = End + 1u;
+	}
+
+	return true;
+}
+
+// 호출 위치 · ValtanPatternSoundCueDocumentDetail::Validate_CatalogAssets (SoundEvent에 Cue.strSoundEvent 전달)
+// 사운드 이벤트 이름의 접두사로 필요한 발탄 사운드 뱅크를 결정한다.
+string_view Required_SoundBank(const string_view SoundEvent)
+{
+	// 판단 1. G_Voltan1과 G_Voltan2 이벤트는 서로 다른 음원 뱅크에 속한다. 모르는 접두어는 임의의 뱅크로
+	// 보내지 않고 매핑 없음으로 남긴다.
+	if (SoundEvent.starts_with("G_Voltan1_"))
+	{
+		return "S_Mob_G_Voltan1";
+	}
+
+	if (SoundEvent.starts_with("G_Voltan2_"))
+	{
+		return "S_Mob_G_Voltan2";
+	}
+
+	return {};
+}
+
+// 대표 호출 위치 · CValtanPatternSoundCueDocument::Load_Source
+// 큐가 참조하는 사운드 이벤트·에셋이 현재 카탈로그와 뱅크에서 해석되는지 확인한다.
+bool_t Validate_CatalogAssets(VALTAN_PATTERN_SOUND_CUE_DOCUMENT& Document, string& strOutStatus)
+{
+	CSoundCueCatalog::EVENT_VARIANTS CatalogEvents;
+
+	if (!CSoundCueCatalog::Load_ClassSnapshot("Valtan", CatalogEvents, strOutStatus))
+	{
+		return false;
+	}
+
+	for (VALTAN_PATTERN_SOUND_CUE& Cue : Document.Cues)
+	{
+		const string_view RequiredBank = Required_SoundBank(Cue.strSoundEvent);
+
+		if (RequiredBank.empty() || RequiredBank != Cue.strSoundBank)
+		{
+			strOutStatus = "Valtan pattern Sound cue bank/event identity is invalid: " + Cue.strBindingId;
+			return false;
+		}
+
+		const auto Event = CatalogEvents.find(Cue.strSoundEvent);
+
+		// 판단 1. CatalogEvents의 끝 반복자는 유효한 원소가 아니므로 조회 실패를 역참조보다 먼저 처리한다.
+		if (CatalogEvents.end() == Event)
+		{
+			strOutStatus = "Valtan pattern Sound event is not declared by the catalog: " + Cue.strSoundEvent;
+			return false;
+		}
+
+		/* A declared event may remain unresolved when the extracted Resource
+			   pack has no WAV for it yet. Preserve that cue for authoring/Detail;
+			   playback treats an empty resolved list as an isolated no-op. */
+		for (const string& AssetId : Event->second)
+		{
+			const std::filesystem::path AssetPath = CRuntimeAssetRoot::Resolve(AssetId);
+			error_code AssetError;
+
+			if (!Is_ValidSoundAssetId(AssetId) || AssetPath.empty() ||
+				!std::filesystem::is_regular_file(AssetPath, AssetError) || AssetError)
+			{
+				strOutStatus = "Valtan pattern Sound catalog asset is missing or invalid: " + AssetId;
+				return false;
+			}
+		}
+
+		Cue.ResolvedAssetIds = Event->second;
+	}
+
+	return true;
+}
+
+using TIMINGS_BY_ACTION = unordered_map<string, vector<ACTION_PRESENTATION_CLIP_TIMING>>;
+
+// 대표 호출 위치 · ValtanPatternSoundCueDocumentDetail::Validate_RuntimeTiming
+// Staged의 값을 출력 참조 OutTimingsByAction로 옮긴다.
+bool_t Build_StrongRuntimeTimings(
+	const VALTAN_PATTERN_SOUND_CUE_DOCUMENT& Document,
+	const BOSS_PATTERN_ANIMATION_BINDING_DOCUMENT& AnimationBindings,
+	const unordered_map<string, f32_t>& ClipSourceDurationSecondsByName,
+	TIMINGS_BY_ACTION& OutTimingsByAction,
+	string& strOutStatus)
+{
+	// 판단 1. 빈 이름로는 대상을 지정할 수 없다. 이 경우에는 false를 반환한다.
+	if (ClipSourceDurationSecondsByName.empty())
+	{
+		strOutStatus = "Valtan pattern Sound save requires current model clip source durations.";
+		return false;
+	}
+
+	TIMINGS_BY_ACTION Staged;
+	Staged.reserve(Document.Cues.size());
+
+	// 판단 2. Timings에 넣을 값은 Document.Cues의 각 항목에서 가져온다.
+	for (const VALTAN_PATTERN_SOUND_CUE& Cue : Document.Cues)
+	{
+		if (Staged.contains(Cue.strActionId))
+		{
+			continue;
+		}
+
+		const BOSS_PATTERN_ANIMATION_BINDING* pBinding = Find_ActionBinding(AnimationBindings, Cue.strActionId);
+
+		// 판단 2-1. pBinding의 멤버 Clips에 접근하기 전에 참조할 대상이 있는지 확인한다.
+		if (nullptr == pBinding || pBinding->bSuppressAnimation || pBinding->Clips.empty())
+		{
+			strOutStatus = "Valtan pattern Sound timing join found no active action: " + Cue.strActionId;
+			return false;
+		}
+
+		vector<ACTION_PRESENTATION_CLIP_TIMING> Timings;
+		Timings.reserve(pBinding->Clips.size());
+
+		// 판단 2-2. Timings에 넣을 값은 pBinding->Clips의 각 항목에서 가져온다.
+		for (const BOSS_PATTERN_ANIMATION_CLIP& Clip : pBinding->Clips)
+		{
+			const auto Duration = ClipSourceDurationSecondsByName.find(Clip.strClipName);
+
+			// 판단 2-2-1. Duration->second가 유한한 수인지 별도로 검사한다. NaN은 일반적인 최솟값·최댓값 비교로 걸러지지 않는다.
+			if (ClipSourceDurationSecondsByName.end() == Duration || !std::isfinite(Duration->second) ||
+				Duration->second <= 0.f)
+			{
+				strOutStatus =
+					"Valtan pattern Sound timing join is missing a valid model duration: " + Clip.strClipName;
+				return false;
+			}
+
+			ACTION_PRESENTATION_CLIP_TIMING Timing{
+				Duration->second,
+				Clip.iPlayMs,
+				Clip.fPlayRate,
+				Clip.bLoop,
+				static_cast<f32_t>(Clip.iSourceStartMs) * 0.001f};
+			f32_t fSourceDurationSeconds = 0.f;
+			f32_t fWallDurationSeconds = 0.f;
+
+			// 판단 2-2-2. Timings.push_back도 Timing를 사용하므로 먼저 Resolve_ClipDuration의 결과를 확인한다. 이 경우에는 false를 반환한다.
+			if (!CActionPresentationTimeline::Resolve_ClipDuration(
+					Timing,
+					fSourceDurationSeconds,
+					fWallDurationSeconds))
+			{
+				strOutStatus =
+					"Valtan pattern Sound timing join rejected a model clip window: " + Clip.strClipOccurrenceId;
+				return false;
+			}
+
+			Timings.push_back(Timing);
+		}
+
+		// 판단 2-3. Staged의 삽입 결과로 같은 키의 두 번째 등장을 구별한다. 중복이면 false를 반환한다.
+		if (!Staged.emplace(Cue.strActionId, std::move(Timings)).second)
+		{
+			strOutStatus = "Valtan pattern Sound timing join found a duplicate action: " + Cue.strActionId;
+			return false;
+		}
+	}
+
+	OutTimingsByAction = std::move(Staged);
+
+	return true;
+}
+
+// 대표 호출 위치 · CValtanPatternSoundCueDocument::Validate_Joined
+// runtime 클립의 실제 길이와 재생 설정에 비추어 사운드 큐 시각이 유효한지 검사한다.
+bool_t Validate_RuntimeTiming(
+	const VALTAN_PATTERN_SOUND_CUE_DOCUMENT& Document,
+	const BOSS_PATTERN_ANIMATION_BINDING_DOCUMENT& AnimationBindings,
+	const unordered_map<string, f32_t>& ClipSourceDurationSecondsByName,
+	string& strOutStatus)
+{
+	TIMINGS_BY_ACTION TimingsByAction;
+
+	// 판단 1. Find_ActionBinding도 AnimationBindings를 사용하므로 먼저 Build_StrongRuntimeTimings의 결과를 확인한다. 이
+	// 경우에는 false를 반환한다.
+	if (!Build_StrongRuntimeTimings(
+			Document,
+			AnimationBindings,
+			ClipSourceDurationSecondsByName,
+			TimingsByAction,
+			strOutStatus))
+	{
+		return false;
+	}
+
+	for (const VALTAN_PATTERN_SOUND_CUE& Cue : Document.Cues)
+	{
+		const BOSS_PATTERN_ANIMATION_BINDING* pBinding = Find_ActionBinding(AnimationBindings, Cue.strActionId);
+		const auto Timings = TimingsByAction.find(Cue.strActionId);
+
+		// 판단 2. pBinding의 멤버 Clips에 접근하기 전에 참조할 대상이 있는지 확인한다.
+		if (nullptr == pBinding || TimingsByAction.end() == Timings)
+		{
+			strOutStatus = "Valtan pattern Sound cue has no strong action timeline: " + Cue.strOccurrenceId;
+			return false;
+		}
+
+		const auto Clip = std::find_if(
+			pBinding->Clips.begin(),
+			pBinding->Clips.end(),
+			[&Cue](const BOSS_PATTERN_ANIMATION_CLIP& Candidate)
+			{
+				return Candidate.strClipOccurrenceId == Cue.strClipOccurrenceId;
+			});
+
+		// 판단 3. pBinding->Clips의 끝 반복자는 유효한 원소가 아니므로 조회 실패를 역참조보다 먼저 처리한다.
+		if (pBinding->Clips.end() == Clip)
+		{
+			strOutStatus = "Valtan pattern Sound cue has no strong clip occurrence: " + Cue.strOccurrenceId;
+			return false;
+		}
+
+		const size_t iClipIndex = static_cast<size_t>(Clip - pBinding->Clips.begin());
+		f32_t fSourceDurationSeconds = 0.f;
+		f32_t fWallDurationSeconds = 0.f;
+		f32_t fCueStartWallSeconds = 0.f;
+		const f32_t fCueSourceSeconds = static_cast<f32_t>(Cue.iStartMs) * 0.001f;
+
+		// 판단 4. iClipIndex를 Timings->second의 첨자로 쓰기 전에 유효 범위인지 확인한다. size()는 마지막 원소 다음 위치다.
+		// 예외 1. 클립 인덱스를 먼저 검사하고 해당 원본의 길이를 구한다. 음향 시작 시각이 원본 클립 끝에 닿거나 넘어가면 이
+		// 발생을 거절한다.
+		// 예외 2. 원본 초를 단계 경과 시간으로 변환하지 못하거나 환산한 ms가 단계 끝 이상이어도 실패한다. 두 시간축을 같은
+		// 값으로 비교하지 않는다.
+		if (iClipIndex >= Timings->second.size() ||
+			!CActionPresentationTimeline::Resolve_ClipDuration(
+				Timings->second[iClipIndex],
+				fSourceDurationSeconds,
+				fWallDurationSeconds) ||
+			fCueSourceSeconds >= Timings->second[iClipIndex].fSourceStartSeconds + fSourceDurationSeconds ||
+			!CActionPresentationTimeline::Resolve_CueWallOffset(
+				Timings->second,
+				iClipIndex,
+				fCueSourceSeconds,
+				0u,
+				fCueStartWallSeconds) ||
+			fCueStartWallSeconds * 1000.f >= static_cast<f32_t>(Cue.iStageDurationMs))
+		{
+			strOutStatus = "Valtan pattern Sound cue is outside its runtime source/stage wall: " + Cue.strOccurrenceId;
+			return false;
+		}
+
+		if (VALTAN_PATTERN_SOUND_REPEAT_POLICY::EACH_LOOP == Cue.eRepeatPolicy && !Timings->second[iClipIndex].bLoop)
+		{
+			strOutStatus = "Valtan each_loop pattern Sound cue has no runtime loop: " + Cue.strOccurrenceId;
+			return false;
+		}
+	}
+
+	return true;
+}
+
+// 호출 위치 · ValtanPatternSoundCueDocumentDetail::Validate_ChangedRuntimeTiming
+// 두 사운드 큐 행에서 사용자가 편집할 수 있는 필드만 대조한다.
+bool_t Has_SameEditableFields(const VALTAN_PATTERN_SOUND_CUE& Current, const VALTAN_PATTERN_SOUND_CUE& Draft)
+{
+	return Current.strSoundBank == Draft.strSoundBank && Current.strSoundEvent == Draft.strSoundEvent &&
+		   Current.eRepeatPolicy == Draft.eRepeatPolicy && Current.iStartMs == Draft.iStartMs &&
+		   Current.strStageId == Draft.strStageId && Current.strActionId == Draft.strActionId &&
+		   Current.strClipOccurrenceId == Draft.strClipOccurrenceId &&
+		   Current.bHasPlaybackOffset == Draft.bHasPlaybackOffset &&
+		   Current.iPlaybackOffsetMs == Draft.iPlaybackOffsetMs &&
+		   Current.bHasPlaybackDuration == Draft.bHasPlaybackDuration &&
+		   Current.iPlaybackDurationMs == Draft.iPlaybackDurationMs;
+}
+
+// 대표 호출 위치 · ValtanPatternSoundCueDocumentDetail::Allocate_AuthoringRowId
+// 클립 occurrence ID와 고정 폭 순번으로 새 사운드 바인딩을 다시 만들 수 있는 ID를 구성한다.
+string Make_AuthoringBindingId(const string_view ClipOccurrenceId, const uint32_t iOrdinal)
+{
+	ostringstream Id;
+	Id << "cue.sound.authoring." << ClipOccurrenceId << '.' << std::setfill('0') << std::setw(4) << iOrdinal;
+
+	return Id.str();
+}
+
+// 대표 호출 위치 · CValtanPatternSoundCueDocument::Add_AuthoringRow (ClipOccurrenceId에 Row.strClipOccurrenceId 전달)
+// Candidate의 값을 출력 참조 OutRowId로 옮긴다.
+bool_t Allocate_AuthoringRowId(
+	const VALTAN_PATTERN_SOUND_CUE_DOCUMENT& Document,
+	const string_view ClipOccurrenceId,
+	VALTAN_PATTERN_SOUND_CUE_ROW_ID& OutRowId,
+	string& strOutStatus)
+{
+	unordered_set<string> BindingIds;
+	unordered_set<string> OccurrenceIds;
+	BindingIds.reserve(Document.Cues.size());
+	OccurrenceIds.reserve(Document.Cues.size());
+
+	for (const VALTAN_PATTERN_SOUND_CUE& Cue : Document.Cues)
+	{
+		BindingIds.insert(Cue.strBindingId);
+		OccurrenceIds.insert(Cue.strOccurrenceId);
+	}
+
+	for (uint32_t iOrdinal = 1u; iOrdinal <= static_cast<uint32_t>(MAX_CUE_COUNT); ++iOrdinal)
+	{
+		VALTAN_PATTERN_SOUND_CUE_ROW_ID Candidate;
+		Candidate.strBindingId = Make_AuthoringBindingId(ClipOccurrenceId, iOrdinal);
+		Candidate.strOccurrenceId = Candidate.strBindingId + ".occurrence.01";
+
+		// 판단 1. 문서와 실행 객체를 다시 연결할 때 사용할 식별자인지 검사한다. 검증을 통과한 ID만 다음 단계에 넘긴다.
+		if (Is_StableId(Candidate.strBindingId) && Is_StableId(Candidate.strOccurrenceId) &&
+			!BindingIds.contains(Candidate.strBindingId) && !OccurrenceIds.contains(Candidate.strOccurrenceId))
+		{
+			OutRowId = std::move(Candidate);
+			return true;
+		}
+	}
+
+	strOutStatus = "Valtan pattern Sound authoring IDs are exhausted for clip occurrence: " + string(ClipOccurrenceId);
+
+	return false;
+}
+
+// 호출 위치 · ValtanPatternSoundCueDocumentDetail::Validate_InventoryTransition
+// 사운드 저작 행 ID가 해당 클립·순번으로 계산되는 결정적 형식인지 확인한다.
+bool_t Is_DeterministicAuthoringRowId(
+	const VALTAN_PATTERN_SOUND_CUE& Cue, uint32_t& iOutOrdinal, string& OutCreationClipId)
+{
+	constexpr string_view RootPrefix = "cue.sound.authoring.";
+	const size_t LastDot = Cue.strBindingId.rfind('.');
+
+	if (!Cue.strBindingId.starts_with(RootPrefix) || LastDot <= RootPrefix.size())
+	{
+		return false;
+	}
+
+	OutCreationClipId = Cue.strBindingId.substr(RootPrefix.size(), LastDot - RootPrefix.size());
+
+	// 판단 1. 문서와 실행 객체를 다시 연결할 때 사용할 식별자인지 검사한다. 검증을 통과한 ID만 다음 단계에 넘긴다.
+	if (!Is_StableId(OutCreationClipId))
+	{
+		return false;
+	}
+
+	const string Prefix = string(RootPrefix) + OutCreationClipId + ".";
+
+	if (!Cue.strBindingId.starts_with(Prefix) || Cue.strOccurrenceId != Cue.strBindingId + ".occurrence.01")
+	{
+		return false;
+	}
+
+	const string_view Suffix(Cue.strBindingId.data() + Prefix.size(), Cue.strBindingId.size() - Prefix.size());
+
+	if (4u != Suffix.size() || !std::all_of(
+								   Suffix.begin(),
+								   Suffix.end(),
+								   [](const char_t Character)
+								   {
+									   return Character >= '0' && Character <= '9';
+								   }))
+	{
+		return false;
+	}
+
+	uint32_t iOrdinal = 0u;
+
+	for (const char_t Character : Suffix)
+	{
+		iOrdinal = iOrdinal * 10u + static_cast<uint32_t>(Character - '0');
+	}
+
+	if (0u == iOrdinal || iOrdinal > MAX_CUE_COUNT ||
+		Make_AuthoringBindingId(OutCreationClipId, iOrdinal) != Cue.strBindingId)
+	{
+		return false;
+	}
+
+	iOutOrdinal = iOrdinal;
+
+	return true;
+}
+
+// 호출 위치 · CValtanPatternSoundCueDocument::Save_Atomic
+// 바뀐 사운드 큐의 시간을 현재 모델의 클립 원본 길이와 비교해 저장 가능한지 검사한다.
+bool_t Validate_ChangedRuntimeTiming(
+	const VALTAN_PATTERN_SOUND_CUE_DOCUMENT& Current,
+	const VALTAN_PATTERN_SOUND_CUE_DOCUMENT& Draft,
+	const BOSS_PATTERN_ANIMATION_BINDING_DOCUMENT& AnimationBindings,
+	const unordered_map<string, f32_t>& ClipSourceDurationSecondsByName,
+	string& strOutStatus)
+{
+	// 판단 1. 빈 이름로는 대상을 지정할 수 없다. 이 경우에는 false를 반환한다.
+	if (ClipSourceDurationSecondsByName.empty())
+	{
+		strOutStatus = "Valtan pattern Sound save requires current model clip source durations.";
+		return false;
+	}
+
+	unordered_map<string, const VALTAN_PATTERN_SOUND_CUE*> CurrentById;
+	CurrentById.reserve(Current.Cues.size());
+
+	for (const VALTAN_PATTERN_SOUND_CUE& Cue : Current.Cues)
+	{
+		CurrentById.emplace(Cue.strBindingId, &Cue);
+	}
+
+	VALTAN_PATTERN_SOUND_CUE_DOCUMENT Changed;
+	Changed.iFormatVersion = Draft.iFormatVersion;
+	Changed.strOwnerArchetypeId = Draft.strOwnerArchetypeId;
+
+	// 판단 2. Changed.Cues에 넣을 값은 Draft.Cues의 각 항목에서 가져온다.
+	for (const VALTAN_PATTERN_SOUND_CUE& Cue : Draft.Cues)
+	{
+		const auto Found = CurrentById.find(Cue.strBindingId);
+
+		if (CurrentById.end() == Found || !Has_SameEditableFields(*Found->second, Cue))
+		{
+			Changed.Cues.push_back(Cue);
+		}
+	}
+
+	if (Changed.Cues.empty())
+	{
+		return true;
+	}
+
+	return Validate_RuntimeTiming(Changed, AnimationBindings, ClipSourceDurationSecondsByName, strOutStatus);
+}
+
+// 호출 위치 · CValtanPatternSoundCueDocument::Load_ForAuthoring
+// staged의 값을 출력 참조 OutDocument로 옮긴다.
+bool_t Parse_StorageText(const string_view Text, VALTAN_PATTERN_SOUND_CUE_DOCUMENT& OutDocument, string& status)
+{
+	DATA_JSON_VALUE root;
+
+	// 판단 1. Read_Unsigned도 root를 사용하므로 먼저 Parse의 결과를 확인한다. 이 경우에는 false를 반환한다.
+	if (!CDataJson::Parse(Text, root, status) ||
+		!Is_ExactObject(root, {"schema", "formatVersion", "ownerArchetypeId", "cues"}))
+	{
+		return false;
+	}
+
+	const auto* schema = root.Find("schema");
+	const auto* owner = root.Find("ownerArchetypeId");
+	const auto* cues = root.Find("cues");
+	uint32_t version = 0u;
+
+	if (!schema || !schema->Is_String() || schema->Get_String() != SCHEMA || !owner || !owner->Is_String() ||
+		owner->Get_String() != OWNER_ARCHETYPE_ID || !Read_Unsigned(root, "formatVersion", 1u, version) ||
+		version != 1u || !cues || !cues->Is_Array() || cues->Get_Array().size() > MAX_CUE_COUNT)
+	{
+		status = "Pattern Sound storage header is invalid.";
+		return false;
+	}
+
+	VALTAN_PATTERN_SOUND_CUE_DOCUMENT staged;
+	staged.strOwnerArchetypeId = OWNER_ARCHETYPE_ID;
+	unordered_set<string> bindingIds, occurrenceIds;
+
+	// 판단 2. staged.Cues에 넣을 값은 cues->Get_Array()의 각 항목에서 가져온다.
+	for (const auto& value : cues->Get_Array())
+	{
+		VALTAN_PATTERN_SOUND_CUE cue;
+
+		// 판단 2-1. bindingIds의 삽입 결과로 같은 키의 두 번째 등장을 구별한다. 중복이면 false를 반환한다.
+		if (!Is_ExactSoundCueObject(
+				value,
+				{"bindingId",
+				 "occurrenceId",
+				 "patternId",
+				 "stageId",
+				 "actionId",
+				 "clipOccurrenceId",
+				 "soundBank",
+				 "soundEvent",
+				 "repeatPolicy",
+				 "startMs"}) ||
+			!Read_String(value, "bindingId", cue.strBindingId) ||
+			!Read_String(value, "occurrenceId", cue.strOccurrenceId) ||
+			!Read_String(value, "patternId", cue.strPatternId) || !Read_String(value, "stageId", cue.strStageId) ||
+			!Read_String(value, "actionId", cue.strActionId) ||
+			!Read_String(value, "clipOccurrenceId", cue.strClipOccurrenceId) ||
+			!Read_String(value, "soundBank", cue.strSoundBank) ||
+			!Read_String(value, "soundEvent", cue.strSoundEvent) || !Read_RepeatPolicy(value, cue.eRepeatPolicy) ||
+			!Read_Unsigned(value, "startMs", CEncounterPatternReference::MAX_STAGE_DURATION_MS, cue.iStartMs) ||
+			!Read_PlaybackRange(value, cue) || !bindingIds.insert(cue.strBindingId).second ||
+			!occurrenceIds.insert(cue.strOccurrenceId).second)
+		{
+			status = "Pattern Sound storage row has an invalid type, range or duplicate identity.";
+			return false;
+		}
+
+		staged.Cues.push_back(std::move(cue));
+	}
+
+	OutDocument = std::move(staged);
+
+	return true;
+}
+
+// 대표 호출 위치 · CValtanPatternSoundCueDocument::Save_Atomic
+// Staged의 값을 출력 참조 OutDocument로 옮긴다.
+bool_t Parse_AuthoringText(
+	const string_view Text,
+	const CEncounterPatternReference& Encounter,
+	const BOSS_PATTERN_ANIMATION_BINDING_DOCUMENT& AnimationBindings,
+	VALTAN_PATTERN_SOUND_CUE_DOCUMENT& OutDocument,
+	string& strOutStatus)
+{
+	size_t iDeclaredCueCount = 0u;
+	VALTAN_PATTERN_SOUND_CUE_DOCUMENT Staged;
+
+	if (!Count_DeclaredCues(Text, iDeclaredCueCount))
+	{
+		strOutStatus = "Valtan pattern Sound source cue array could not be counted strictly.";
+		return false;
+	}
+
+	if (!CValtanPatternSoundCueDocument::Parse_Text(Text, Encounter, AnimationBindings, Staged, strOutStatus))
+	{
+		return false;
+	}
+
+	// 판단 1. 원문이 선언한 큐 개수와 Encounter 기준으로 읽힌 큐 개수가 같아야 한다. 읽기 과정에서 행이 빠진
+	// 문서를 정상 초안으로 교체하지 않는다.
+	if (Staged.Cues.size() != iDeclaredCueCount)
+	{
+		strOutStatus = "Valtan pattern Sound authoring load requires every source cue to join.";
+		return false;
+	}
+
+	if (!Validate_CatalogAssets(Staged, strOutStatus))
+	{
+		return false;
+	}
+
+	OutDocument = std::move(Staged);
+
+	return true;
+}
+
+// 호출 위치 · CValtanPatternSoundCueDocument::Save_Atomic
+// 사운드 큐 인벤토리의 변경 전후 항목을 대조해 허용된 추가·수정·삭제인지 확인한다.
+bool_t Validate_InventoryTransition(
+	const VALTAN_PATTERN_SOUND_CUE_DOCUMENT& Current,
+	const VALTAN_PATTERN_SOUND_CUE_DOCUMENT& Draft,
+	const BOSS_PATTERN_ANIMATION_BINDING_DOCUMENT& AnimationBindings,
+	const unordered_map<string, f32_t>& ClipSourceDurationSecondsByName,
+	string& strOutStatus)
+{
+	unordered_map<string, const VALTAN_PATTERN_SOUND_CUE*> CurrentById;
+	CurrentById.reserve(Current.Cues.size());
+
+	for (const VALTAN_PATTERN_SOUND_CUE& Cue : Current.Cues)
+	{
+		// 판단 1. CurrentById의 삽입 결과로 같은 키의 두 번째 등장을 구별한다. 중복이면 false를 반환한다.
+		if (!CurrentById.emplace(Cue.strBindingId, &Cue).second)
+		{
+			strOutStatus = "Valtan pattern Sound baseline has a duplicate stable binding ID.";
+			return false;
+		}
+	}
+
+	unordered_set<string> DraftBindingIds;
+	unordered_set<string> DraftOccurrenceIds;
+	DraftBindingIds.reserve(Draft.Cues.size());
+	DraftOccurrenceIds.reserve(Draft.Cues.size());
+	vector<const VALTAN_PATTERN_SOUND_CUE*> Added;
+
+	// 판단 2. Added에 넣을 값은 Draft.Cues의 각 항목에서 가져온다.
+	for (const VALTAN_PATTERN_SOUND_CUE& Cue : Draft.Cues)
+	{
+		// 판단 2-1. DraftBindingIds의 삽입 결과로 같은 키의 두 번째 등장을 구별한다. 중복이면 false를 반환한다.
+		if (!DraftBindingIds.insert(Cue.strBindingId).second || !DraftOccurrenceIds.insert(Cue.strOccurrenceId).second)
+		{
+			strOutStatus = "Valtan pattern Sound draft has a duplicate stable row identity.";
+			return false;
+		}
+
+		const auto Found = CurrentById.find(Cue.strBindingId);
+
+		// 판단 2-2. CurrentById의 끝 반복자는 유효한 원소가 아니므로 조회 실패를 역참조보다 먼저 처리한다.
+		if (CurrentById.end() == Found)
+		{
+			Added.push_back(&Cue);
+			continue;
+		}
+
+		if (Found->second->strOccurrenceId != Cue.strOccurrenceId || Found->second->strPatternId != Cue.strPatternId)
+		{
+			strOutStatus = "Valtan pattern Sound cue stable identity changed: " + Cue.strBindingId;
+			return false;
+		}
+	}
+
+	map<string, vector<const VALTAN_PATTERN_SOUND_CUE*>> AddedByClipOccurrence;
+
+	for (const VALTAN_PATTERN_SOUND_CUE* pCue : Added)
+	{
+		uint32_t iOrdinal = 0u;
+		string CreationClipId;
+
+		// 판단 3. pCue의 멤버 strBindingId에 접근하기 전에 참조할 대상이 있는지 확인한다.
+		if (nullptr == pCue || !Is_DeterministicAuthoringRowId(*pCue, iOrdinal, CreationClipId))
+		{
+			strOutStatus = "Added Valtan pattern Sound row has no deterministic authoring ID.";
+			return false;
+		}
+
+		AddedByClipOccurrence[CreationClipId].push_back(pCue);
+	}
+
+	VALTAN_PATTERN_SOUND_CUE_DOCUMENT AllocationInventory = Current;
+
+	for (const auto& [ClipOccurrenceId, Rows] : AddedByClipOccurrence)
+	{
+		unordered_set<string> ExpectedBindingIds;
+
+		for (size_t i = 0u; i < Rows.size(); ++i)
+		{
+			VALTAN_PATTERN_SOUND_CUE_ROW_ID Expected;
+
+			if (!Allocate_AuthoringRowId(AllocationInventory, ClipOccurrenceId, Expected, strOutStatus))
+			{
+				return false;
+			}
+
+			ExpectedBindingIds.insert(Expected.strBindingId);
+			VALTAN_PATTERN_SOUND_CUE Reserved;
+			Reserved.strBindingId = std::move(Expected.strBindingId);
+			Reserved.strOccurrenceId = std::move(Expected.strOccurrenceId);
+			AllocationInventory.Cues.push_back(std::move(Reserved));
+		}
+
+		for (const VALTAN_PATTERN_SOUND_CUE* pCue : Rows)
+		{
+			if (!ExpectedBindingIds.erase(pCue->strBindingId))
+			{
+				strOutStatus = "Added Valtan pattern Sound row skipped its deterministic authoring ordinal.";
+				return false;
+			}
+		}
+
+		if (!ExpectedBindingIds.empty())
+		{
+			return false;
+		}
+	}
+
+	VALTAN_PATTERN_SOUND_CUE_DOCUMENT Removed;
+	Removed.iFormatVersion = Current.iFormatVersion;
+	Removed.strOwnerArchetypeId = Current.strOwnerArchetypeId;
+
+	for (const VALTAN_PATTERN_SOUND_CUE& Cue : Current.Cues)
+	{
+		if (!DraftBindingIds.contains(Cue.strBindingId))
+		{
+			Removed.Cues.push_back(Cue);
+		}
+	}
+
+	if (!Removed.Cues.empty())
+	{
+		TIMINGS_BY_ACTION RemovedTimings;
+
+		if (!Build_StrongRuntimeTimings(
+				Removed,
+				AnimationBindings,
+				ClipSourceDurationSecondsByName,
+				RemovedTimings,
+				strOutStatus))
+		{
+			strOutStatus = "Removed Valtan pattern Sound row lost its current model dependency: " + strOutStatus;
+			return false;
+		}
+	}
+
+	return true;
+}
+
+// 호출 위치 · CValtanPatternSoundCueDocument::Save_Atomic (반환값을 Temporary에 저장)
+// 원본 사운드 저작 파일과 충돌하지 않을 임시 저장 경로를 만든다.
+std::filesystem::path Make_TemporaryPath(const std::filesystem::path& Destination)
+{
+	static std::atomic_uint64_t Sequence{0u};
+	std::filesystem::path Temporary = Destination;
+	Temporary += L".tmp." + std::to_wstring(GetCurrentProcessId()) + L"." + std::to_wstring(GetCurrentThreadId()) +
+				 L"." + std::to_wstring(GetTickCount64()) + L"." +
+				 std::to_wstring(Sequence.fetch_add(1u, std::memory_order_relaxed) + 1u);
+
+	return Temporary;
+}
+
+// 대표 호출 위치 · CValtanPatternSoundCueDocument::Save_Atomic
+// 저장 작업에 사용한 임시 파일을 정리한다.
+void Remove_Temporary(const std::filesystem::path& Path)
+{
+	error_code CleanupError;
+	std::filesystem::remove(Path, CleanupError);
+}
+
+// 호출 위치 · CValtanPatternSoundCueDocument::Save_Atomic
+// 새 임시 파일에 전체 바이트를 기록하고 디스크 반영 여부를 확인한 뒤 파일 핸들을 정리한다.
+bool_t Write_DurableFile(const std::filesystem::path& Path, const string& Text, string& strOutStatus)
+{
+	const HANDLE File =
+		CreateFileW(Path.c_str(), GENERIC_WRITE, 0u, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+
+	if (INVALID_HANDLE_VALUE == File)
+	{
+		strOutStatus =
+			"Valtan pattern Sound staging file could not be created (Win32 " + std::to_string(GetLastError()) + ").";
+		return false;
+	}
+
+	bool_t bWrote = true;
+	size_t iOffset = 0u;
+
+	// 판단 1. 파일 쓰기는 요청한 양보다 적게 성공할 수 있어 남은 바이트를 끝까지 확인한다. 디스크 반영이나 닫기에서
+	// 실패한 파일도 저장 후보로 넘기지 않는다.
+	while (iOffset < Text.size())
+	{
+		const DWORD iRequested =
+			static_cast<DWORD>(std::min<size_t>(Text.size() - iOffset, static_cast<size_t>(MAXDWORD)));
+		DWORD iWritten = 0u;
+
+		if (!WriteFile(File, Text.data() + iOffset, iRequested, &iWritten, nullptr) || 0u == iWritten)
+		{
+			bWrote = false;
+			break;
+		}
+
+		iOffset += iWritten;
+	}
+
+	const bool_t bDurable = bWrote && FlushFileBuffers(File);
+	const DWORD iWriteError = bDurable ? ERROR_SUCCESS : GetLastError();
+	const bool_t bClosed = CloseHandle(File);
+	const DWORD iCloseError = bClosed ? ERROR_SUCCESS : GetLastError();
+
+	if (!bDurable || !bClosed)
+	{
+		Remove_Temporary(Path);
+		strOutStatus = "Valtan pattern Sound staging write failed (Win32 " +
+					   std::to_string(bDurable ? iCloseError : iWriteError) + "); previous source preserved.";
+		return false;
+	}
+
+	return true;
+}
+
+// 호출 위치 · CValtanPatternSoundCueDocument::Save_Atomic
+// 목적 파일의 존재 여부를 확인해 준비한 임시본을 최종 저장 경로로 교체한다.
+bool_t Commit_Temporary(const std::filesystem::path& Destination, const std::filesystem::path& Temporary)
+{
+	error_code ExistsError;
+	const bool_t bExists = std::filesystem::exists(Destination, ExistsError);
+
+	// 판단 1. 기존 파일이 있으면 교체 연산을, 없으면 준비한 임시 파일의 이동을 사용한다. 목적지를 확인하지 못하면 기존
+	// 파일이 없다고 가정하지 않는다.
+	if (ExistsError)
+	{
+		return false;
+	}
+
+	if (bExists &&
+		FALSE !=
+			ReplaceFileW(Destination.c_str(), Temporary.c_str(), nullptr, REPLACEFILE_WRITE_THROUGH, nullptr, nullptr))
+	{
+		return true;
+	}
+
+	return FALSE !=
+		   MoveFileExW(Temporary.c_str(), Destination.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+}
+
+// CValtanPatternSoundCueDocument::Save_Atomic에서 지역 선언에 쓰는 형식이다.
+struct SOUND_JOINED_OWNER_SOURCE_SNAPSHOT final
+{
+	std::filesystem::path Path;
+	string SourceBytes;
+};
+
+class SOUND_JOINED_OWNER_COMMIT_GUARD final
+{
+public:
+	// 호출 위치 · CValtanPatternSoundCueDocument::Save_Atomic
+	// 저장 뮤텍스를 획득하고 원본·의존 파일이 기대 상태인지 확인해 교체 직전의 변경을 감지한다.
+	bool_t Lock_AndVerify(
+		const array<SOUND_JOINED_OWNER_SOURCE_SNAPSHOT, 2u>& DependencySnapshots,
+		const std::filesystem::path& SoundDestination,
+		const string_view ExpectedSoundSourceBytes,
+		string& strOutStatus)
+	{
+		m_Mutex = CreateMutexW(nullptr, FALSE, SOUND_AUTHORING_SAVE_MUTEX);
+
+		if (nullptr == m_Mutex)
+		{
+			strOutStatus = "Valtan pattern Sound Save could not create its bounded destination commit mutex.";
+			return false;
+		}
+
+		const DWORD WaitResult = WaitForSingleObject(m_Mutex, 5000u);
+
+		if (WAIT_OBJECT_0 != WaitResult && WAIT_ABANDONED != WaitResult)
+		{
+			strOutStatus = "Valtan pattern Sound Save timed out waiting for its destination commit mutex.";
+			return false;
+		}
+
+		m_ownsMutex = true;
+
+		// 판단 1. m_DependencyHandles에 넣을 값은 DependencySnapshots의 각 항목에서 가져온다.
+		for (const SOUND_JOINED_OWNER_SOURCE_SNAPSHOT& Snapshot : DependencySnapshots)
+		{
+			/* Deny write/delete sharing until the Sound ReplaceFile has
+				   completed. Animation Save and Encounter publish therefore cannot
+				   invalidate the exact join after preflight. */
+			const HANDLE Handle = CreateFileW(
+				Snapshot.Path.c_str(),
+				GENERIC_READ,
+				FILE_SHARE_READ,
+				nullptr,
+				OPEN_EXISTING,
+				FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
+				nullptr);
+
+			if (INVALID_HANDLE_VALUE == Handle)
+			{
+				strOutStatus =
+					"Valtan pattern Sound Save could not lock an Encounter/Animation dependency for commit CAS: " +
+					Snapshot.Path.string();
+				return false;
+			}
+
+			m_DependencyHandles.push_back(Handle);
+			string CommitDependencyBytes;
+
+			if (!Read_File(Snapshot.Path, CommitDependencyBytes) || CommitDependencyBytes != Snapshot.SourceBytes)
+			{
+				strOutStatus =
+					"Valtan pattern Sound Save rejected stale joined owners at commit; Encounter/Animation bytes changed while staging: " +
+					Snapshot.Path.string();
+				return false;
+			}
+		}
+
+		string CurrentSoundBytes;
+
+		if (!Read_File(SoundDestination, CurrentSoundBytes) || CurrentSoundBytes != ExpectedSoundSourceBytes)
+		{
+			strOutStatus = "Valtan pattern Sound source changed during save; previous/current source preserved.";
+			return false;
+		}
+
+		return true;
+	}
+
+private:
+	HANDLE m_Mutex = nullptr;
+	bool_t m_ownsMutex = false;
+	vector<HANDLE> m_DependencyHandles;
+
+public:
+	// 객체의 수명이 끝날 때 Handle에 CloseHandle 적용, m_Mutex에 ReleaseMutex 적용, m_Mutex에 CloseHandle 적용으로 획득한 자원을 정리한다.
+	~SOUND_JOINED_OWNER_COMMIT_GUARD()
+	{
+		// 판단 1. 이 작업이 획득한 뮤텍스만 반납한다. 소유권과 별도로 열린 핸들을 닫아 커밋 중간에 실패해도 다음 작업에
+		// 잠금이 남지 않는다.
+		for (const HANDLE Handle : m_DependencyHandles)
+		{
+			CloseHandle(Handle);
+		}
+
+		if (m_ownsMutex && nullptr != m_Mutex)
+		{
+			ReleaseMutex(m_Mutex);
+		}
+
+		if (nullptr != m_Mutex)
+		{
+			CloseHandle(m_Mutex);
+		}
+	}
+};
+
+#if defined(LOSTARK_VALTAN_TEST_SERVICE_HARNESS)
+// 호출 위치 · CValtanPatternSoundCueDocument::Save_Atomic
+void Invoke_SoundDependencyPrecommitMutationTestHook()
+{
+	// 판단 1. 저장 직전 의존성이 바뀌는 상황을 재현하는 하네스 전용 환경 설정이 있을 때만 테스트 동작을 수행한다.
+	constexpr wchar_t TEST_HOOK[] = L"LOSTARK_TEST_VALTAN_SOUND_MUTATE_DEPENDENCY_BEFORE_COMMIT";
+	const DWORD Required = GetEnvironmentVariableW(TEST_HOOK, nullptr, 0u);
+
+	if (Required <= 1u)
+	{
+		return;
+	}
+
+	vector<wchar_t> Value(Required);
+	const DWORD Copied = GetEnvironmentVariableW(TEST_HOOK, Value.data(), Required);
+
+	if (0u == Copied || Copied >= Required)
+	{
+		return;
+	}
+
+	ofstream Mutation(std::filesystem::path(Value.data()), std::ios::binary | std::ios::app);
+	Mutation.put(' ');
+	Mutation.flush();
+}
+#endif
+NS_END
+
+using namespace ValtanPatternSoundCueDocumentDetail;
+
+// 비어 있지 않은 원본의 바이트 수와 64자리 16진 SHA-256을 갖췄는지 검사한 뒤 저장 검증에서 지문을 사용하게 한다.
+bool_t Client::VALTAN_PATTERN_SOUND_SOURCE_RECEIPT::Is_Valid() const
+{
+	return 64u == strSha256.size() && 0u != iBytes &&
+		   std::all_of(
+			   strSha256.begin(),
+			   strSha256.end(),
+			   [](const char_t Character)
+			   {
+				   return (Character >= '0' && Character <= '9') || (Character >= 'a' && Character <= 'f');
+			   });
+}
+
+NS_BEGIN(Client)
+
+CValtanPatternSoundSourceReadAdmission::~CValtanPatternSoundSourceReadAdmission()
+{
+	delete static_cast<VALTAN_PATTERN_SOUND_SOURCE_READ_STATE*>(m_pState);
+	m_pState = nullptr;
+}
+
+bool_t CValtanPatternSoundSourceReadAdmission::Acquire(
+	VALTAN_PATTERN_SOUND_SOURCE_RECEIPT& OutReceipt, string& strOutStatus)
+{
+	if (nullptr != m_pState)
+	{
+		strOutStatus = "Valtan Pattern Sound source read admission is already held.";
+		return false;
+	}
+
+	unique_ptr<VALTAN_PATTERN_SOUND_SOURCE_READ_STATE> State =
+		std::make_unique<VALTAN_PATTERN_SOUND_SOURCE_READ_STATE>();
+
+	State->Mutex = CreateMutexW(nullptr, FALSE, SOUND_AUTHORING_SAVE_MUTEX);
+
+	// 판단 1. 이미 읽기 세션이 있거나 원본 뮤텍스를 얻지 못하면 새 세션을 열지 않는다. 읽기 상태와 핸들이 모두
+	// 준비됐을 때만 소유권을 넘긴다.
+	if (nullptr == State->Mutex)
+	{
+		strOutStatus = "Valtan Pattern Sound playback could not create its source admission mutex.";
+		return false;
+	}
+
+	const DWORD WaitResult = WaitForSingleObject(State->Mutex, 5000u);
+
+	if (WAIT_OBJECT_0 != WaitResult && WAIT_ABANDONED != WaitResult)
+	{
+		strOutStatus = "Valtan Pattern Sound playback timed out waiting for the source owner.";
+		return false;
+	}
+
+	State->OwnsMutex = true;
+
+	const std::filesystem::path Path = CValtanPatternSoundCueDocument::Resolve_PublishedPath();
+	State->File = CreateFileW(
+		Path.c_str(),
+		GENERIC_READ,
+		FILE_SHARE_READ,
+		nullptr,
+		OPEN_EXISTING,
+		FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
+		nullptr);
+
+	if (Path.empty() || INVALID_HANDLE_VALUE == State->File)
+	{
+		strOutStatus =
+			"Valtan Pattern Sound playback could not lock the exact source against replacement: " + Path.string() + ".";
+		return false;
+	}
+
+	LARGE_INTEGER FileBytes{};
+
+	if (FALSE == GetFileSizeEx(State->File, &FileBytes) || FileBytes.QuadPart <= 0 ||
+		static_cast<uint64_t>(FileBytes.QuadPart) > MAX_SOUND_SOURCE_BYTES)
+	{
+		strOutStatus = "Valtan Pattern Sound source size is invalid for exact playback admission.";
+		return false;
+	}
+
+	string Bytes(static_cast<size_t>(FileBytes.QuadPart), '\0');
+	size_t Offset = 0u;
+
+	while (Offset < Bytes.size())
+	{
+		const DWORD Requested =
+			static_cast<DWORD>((std::min)(Bytes.size() - Offset, static_cast<size_t>((numeric_limits<DWORD>::max)())));
+		DWORD Read = 0u;
+
+		if (FALSE == ReadFile(State->File, Bytes.data() + Offset, Requested, &Read, nullptr) || 0u == Read)
+		{
+			strOutStatus = "Valtan Pattern Sound playback could not read the locked source bytes.";
+			return false;
+		}
+
+		Offset += Read;
+	}
+
+	VALTAN_PATTERN_SOUND_SOURCE_RECEIPT StagedReceipt;
+
+	if (!BuildSoundSourceReceipt(Bytes, StagedReceipt) || !StagedReceipt.Is_Valid())
+	{
+		strOutStatus = "Valtan Pattern Sound playback could not hash the locked source bytes.";
+		return false;
+	}
+
+	m_pState = State.release();
+	OutReceipt = std::move(StagedReceipt);
+	strOutStatus = "Locked the exact Valtan Pattern Sound source generation for playback submission.";
+
+	return true;
+}
+
+std::filesystem::path CValtanPatternSoundCueDocument::Resolve_PublishedPath()
+{
+	return CProjectDataRoot::Resolve(L"Valtan/Published/Valtan.patternsoundcues.json");
+}
+
+std::filesystem::path CValtanPatternSoundCueDocument::Resolve_Path()
+{
+	return CProjectDataRoot::Resolve(
+		std::filesystem::path(L"Animation") / L"Authored" / L"Valtan" / L"Valtan.patternsoundcues.json");
+}
+
+// 호출 위치 · ValtanPatternSoundCueDocumentDetail::Parse_AuthoringText
+// 발탄 사운드 저작 JSON에서 단계별·클립별 큐를 읽어 재생·편집 입력을 구성한다.
+bool_t CValtanPatternSoundCueDocument::Parse_Text(
+	const string_view Text,
+	const CEncounterPatternReference& Encounter,
+	const BOSS_PATTERN_ANIMATION_BINDING_DOCUMENT& AnimationBindings,
+	VALTAN_PATTERN_SOUND_CUE_DOCUMENT& InOutDocument,
+	string& strOutStatus)
+{
+	// 판단 1. 준비 단계가 끝나지 않은 객체는 아직 그리거나 조회할 자원을 제공할 수 없다. 준비 여부를 사용 전에 확인한다.
+	if (!Encounter.Is_Ready() || Encounter.Get_BossArchetypeId() != OWNER_ARCHETYPE_ID ||
+		AnimationBindings.strBossArchetypeId != OWNER_ARCHETYPE_ID)
+	{
+		strOutStatus = "Valtan pattern Sound cues require the validated Valtan encounter.";
+		return false;
+	}
+
+	DATA_JSON_VALUE Root;
+	string ParseError;
+	DATA_JSON_PARSE_LIMITS Limits{};
+	Limits.iMaximumBytes = 512u * 1024u;
+	Limits.iMaximumDepth = 8u;
+	Limits.iMaximumValues = 8192u;
+
+	// 판단 2. Read_Unsigned도 Root를 사용하므로 먼저 Parse의 결과를 확인한다. 이 경우에는 false를 반환한다.
+	if (!CDataJson::Parse(Text, Root, ParseError, Limits) ||
+		!Is_ExactObject(Root, {"schema", "formatVersion", "ownerArchetypeId", "cues"}))
+	{
+		strOutStatus = "Valtan pattern Sound cue JSON is malformed: " + ParseError;
+		return false;
+	}
+
+	const DATA_JSON_VALUE* pSchema = Root.Find("schema");
+	const DATA_JSON_VALUE* pOwner = Root.Find("ownerArchetypeId");
+	const DATA_JSON_VALUE* pCues = Root.Find("cues");
+	uint32_t iFormatVersion = 0u;
+
+	// 판단 3. 뒤의 JSON 접근은 문자열 형태를 전제로 한다. 다른 형식이 들어오면 필드나 원소를 읽기 전에 검사 결과를 반환한다.
+	// 예외 1. 사운드 큐 문서의 스키마·버전·소유 보스가 발탄 원형 및 현재 Encounter와 일치해야 한다.
+	// 예외 2. 큐 목록의 타입과 개수가 허용 범위여야 개별 바인딩을 읽는다. 헤더가 틀리면 일부 큐만 채택하지 않는다.
+	if (nullptr == pSchema || !pSchema->Is_String() || pSchema->Get_String() != SCHEMA ||
+		!Read_Unsigned(Root, "formatVersion", FORMAT_VERSION, iFormatVersion) || iFormatVersion != FORMAT_VERSION ||
+		nullptr == pOwner || !pOwner->Is_String() || pOwner->Get_String() != OWNER_ARCHETYPE_ID ||
+		pOwner->Get_String() != Encounter.Get_BossArchetypeId() || nullptr == pCues || !pCues->Is_Array() ||
+		pCues->Get_Array().empty() || pCues->Get_Array().size() > MAX_CUE_COUNT)
+	{
+		strOutStatus = "Valtan pattern Sound cue header is invalid.";
+		return false;
+	}
+
+	VALTAN_PATTERN_SOUND_CUE_DOCUMENT Staged;
+	Staged.iFormatVersion = iFormatVersion;
+	Staged.strOwnerArchetypeId = pOwner->Get_String();
+	Staged.Cues.reserve(pCues->Get_Array().size());
+	unordered_set<string> BindingIds;
+	unordered_set<string> OccurrenceIds;
+	unordered_set<string> ActionClipOccurrenceTuples;
+	size_t iSkippedUnimplementedPatternCount = 0u;
+	size_t iSkippedSuppressedAnimationCount = 0u;
+
+	// 판단 4. pCues->Get_Array()의 각 원소를 검사한다. 원소 하나의 오류도 배열 전체를 읽은 성공으로 넘기지 않도록 한다.
+	for (const DATA_JSON_VALUE& CueValue : pCues->Get_Array())
+	{
+		if (!Is_ExactSoundCueObject(
+				CueValue,
+				{"bindingId",
+				 "occurrenceId",
+				 "patternId",
+				 "stageId",
+				 "actionId",
+				 "clipOccurrenceId",
+				 "soundBank",
+				 "soundEvent",
+				 "repeatPolicy",
+				 "startMs"}))
+		{
+			strOutStatus = "Valtan pattern Sound cue has unexpected properties.";
+			return false;
+		}
+
+		VALTAN_PATTERN_SOUND_CUE Cue;
+
+		// 예외 1. 바인딩과 발생, 패턴·단계·행동·클립 발생 ID, 음원 뱅크·이벤트를 모두 읽을 수 있어야 한다.
+		// 예외 2. 반복·시작 ms와 선택 오프셋/길이 등이 유효하며 식별자가 유일해야 한다. 먼저 실패한 행에서 사운드 문서의
+		// 판독을 중단한다.
+		if (!Read_String(CueValue, "bindingId", Cue.strBindingId) ||
+			!Read_String(CueValue, "occurrenceId", Cue.strOccurrenceId) ||
+			!Read_String(CueValue, "patternId", Cue.strPatternId) ||
+			!Read_String(CueValue, "stageId", Cue.strStageId) || !Read_String(CueValue, "actionId", Cue.strActionId) ||
+			!Read_String(CueValue, "clipOccurrenceId", Cue.strClipOccurrenceId) ||
+			!Read_String(CueValue, "soundBank", Cue.strSoundBank) ||
+			!Read_String(CueValue, "soundEvent", Cue.strSoundEvent) ||
+			!Read_RepeatPolicy(CueValue, Cue.eRepeatPolicy) ||
+			!Read_Unsigned(CueValue, "startMs", CEncounterPatternReference::MAX_STAGE_DURATION_MS, Cue.iStartMs) ||
+			!Read_PlaybackRange(CueValue, Cue) || !BindingIds.insert(Cue.strBindingId).second ||
+			!OccurrenceIds.insert(Cue.strOccurrenceId).second)
+		{
+			strOutStatus = "Valtan pattern Sound cue identity or policy is invalid.";
+			return false;
+		}
+
+		/* Only an explicitly suppressed, known action (NONE + []) can leave a
+		stale sound occurrence behind. Typos/unknown actions and broken active
+		clip joins remain corrupt data and must preserve the previous document. */
+		const BOSS_PATTERN_ANIMATION_BINDING* pAnimationBinding =
+			Find_ActionBinding(AnimationBindings, Cue.strActionId);
+
+		// 판단 4-2. pAnimationBinding의 멤버 bSuppressAnimation에 접근하려면 대상이 있어야 한다. 대상이 없으면 이 경로를 끝낸다.
+		if (nullptr == pAnimationBinding)
+		{
+			strOutStatus = "Valtan pattern Sound cue action has no animation binding: " + Cue.strActionId;
+			return false;
+		}
+
+		const bool_t isSuppressedAnimation = pAnimationBinding->bSuppressAnimation && pAnimationBinding->Clips.empty();
+
+		if (pAnimationBinding->bSuppressAnimation && !pAnimationBinding->Clips.empty())
+		{
+			strOutStatus = "Valtan suppressed animation binding unexpectedly declares clips: " + Cue.strActionId;
+			return false;
+		}
+
+		// Explicit NONE retires the entire animation tuple: its old encounter
+		// stage can also have been removed (sequence.four.step-02).
+		if (isSuppressedAnimation)
+		{
+			++iSkippedSuppressedAnimationCount;
+			continue;
+		}
+
+		const BOSS_PATTERN_ANIMATION_CLIP* pAnimationClip =
+			Find_ClipOccurrence(*pAnimationBinding, Cue.strClipOccurrenceId);
+
+		if (nullptr == pAnimationClip)
+		{
+			strOutStatus =
+				"Valtan pattern Sound cue clip occurrence is not owned by its action: " + Cue.strOccurrenceId;
+			return false;
+		}
+
+		if (VALTAN_PATTERN_SOUND_REPEAT_POLICY::EACH_LOOP == Cue.eRepeatPolicy && !pAnimationClip->bLoop)
+		{
+			strOutStatus = "Valtan pattern Sound each_loop cue references a non-loop clip: " + Cue.strOccurrenceId;
+			return false;
+		}
+
+		/* A pattern authored at the animation/sound-cue layer but not yet wired into
+		Data/Encounters/Valtan/ValtanEncounter.json (real Server hit shape/damage/motion
+		not authored yet -- e.g. VALTAN_ARENA_BREAK_33/_84) is not a corrupt document,
+		just content that has not reached that layer yet. Skip only this cue instead of
+		fail-closing every other real cue in the same document. */
+		const ENCOUNTER_PATTERN_REFERENCE* pPattern = Encounter.Find_Pattern(Cue.strPatternId);
+
+		if (nullptr == pPattern)
+		{
+			OutputDebugStringA(("[Client][Valtan] pattern Sound cue skipped -- "
+								"pattern not yet in Encounter: " +
+								Cue.strPatternId + "\n")
+								   .c_str());
+			++iSkippedUnimplementedPatternCount;
+			continue;
+		}
+
+		const auto Stage = std::find_if(
+			pPattern->stages.begin(),
+			pPattern->stages.end(),
+			[&Cue](const ENCOUNTER_STAGE_REFERENCE& Value)
+			{
+				return Value.stageId == Cue.strStageId;
+			});
+
+		if (pPattern->stages.end() == Stage || Stage->actionId != Cue.strActionId || 0u == Stage->iDurationMs)
+		{
+			strOutStatus = "Valtan pattern Sound cue encounter tuple is invalid: " + Cue.strBindingId;
+			return false;
+		}
+
+		Cue.iStageIndex = static_cast<uint32_t>(Stage - pPattern->stages.begin());
+		Cue.iStageDurationMs = Stage->iDurationMs;
+
+		const uint64_t iSegmentEndMs =
+			static_cast<uint64_t>(pAnimationClip->iSourceStartMs) + static_cast<uint64_t>(pAnimationClip->iPlayMs);
+
+		if (Cue.iStartMs < pAnimationClip->iSourceStartMs ||
+			(0u != pAnimationClip->iPlayMs && Cue.iStartMs >= iSegmentEndMs))
+		{
+			strOutStatus = "Valtan pattern Sound cue source window is outside its clip segment: " + Cue.strOccurrenceId;
+			return false;
+		}
+
+		const string Tuple = Cue.strActionId + "\n" + Cue.strClipOccurrenceId + "\n" + Cue.strOccurrenceId;
+
+		if (!ActionClipOccurrenceTuples.insert(Tuple).second)
+		{
+			strOutStatus = "Duplicate Valtan action/clip/Sound cue occurrence tuple.";
+			return false;
+		}
+
+		Staged.Cues.push_back(std::move(Cue));
+	}
+
+	std::sort(
+		Staged.Cues.begin(),
+		Staged.Cues.end(),
+		[](const VALTAN_PATTERN_SOUND_CUE& Left, const VALTAN_PATTERN_SOUND_CUE& Right)
+		{
+			return std::tie(Left.strActionId, Left.strClipOccurrenceId, Left.iStartMs, Left.strOccurrenceId) <
+				   std::tie(Right.strActionId, Right.strClipOccurrenceId, Right.iStartMs, Right.strOccurrenceId);
+		});
+	InOutDocument = std::move(Staged);
+	strOutStatus = "Parsed " + std::to_string(InOutDocument.Cues.size()) +
+				   " clip-occurrence-qualified Valtan pattern Sound cue(s), skipped " +
+				   std::to_string(iSkippedUnimplementedPatternCount) + " not-yet-implemented-pattern cue(s), " +
+				   std::to_string(iSkippedSuppressedAnimationCount) + " explicitly suppressed-animation cue(s).";
+
+	return true;
+}
+
+// 원본 확인 기록을 쓰지 않는 호출은 지역 확인 기록을 생성해 같은 패턴 음향 로드 경로를 사용한다.
+bool_t CValtanPatternSoundCueDocument::Load_Source(
+	VALTAN_PATTERN_SOUND_CUE_DOCUMENT& InOutDocument, string& strOutStatus)
+{
+	VALTAN_PATTERN_SOUND_SOURCE_RECEIPT IgnoredReceipt;
+
+	return Load_Source(InOutDocument, IgnoredReceipt, strOutStatus);
+}
+
+bool_t CValtanPatternSoundCueDocument::Load_Source(
+	VALTAN_PATTERN_SOUND_CUE_DOCUMENT& InOutDocument,
+	VALTAN_PATTERN_SOUND_SOURCE_RECEIPT& InOutReceipt,
+	string& strOutStatus)
+{
+	CValtanPatternSoundSourceReadAdmission SourceAdmission;
+	VALTAN_PATTERN_SOUND_SOURCE_RECEIPT StagedReceipt;
+
+	if (!SourceAdmission.Acquire(StagedReceipt, strOutStatus))
+	{
+		return false;
+	}
+
+	CEncounterPatternReference Encounter;
+
+	// 판단 1. Parse_Text도 Encounter를 사용하므로 먼저 Load_EncounterReference의 결과를 확인한다. 이 경우에는 false를 반환한다.
+	if (!Load_EncounterReference(Encounter, strOutStatus))
+	{
+		return false;
+	}
+
+	const std::filesystem::path Path = Resolve_PublishedPath();
+	ifstream Input(Path, std::ios::binary);
+
+	if (Path.empty() || !Input)
+	{
+		strOutStatus = "Missing Valtan pattern Sound cue document: " + Path.string();
+		return false;
+	}
+
+	const string Text{std::istreambuf_iterator<char>(Input), std::istreambuf_iterator<char>()};
+	BOSS_PATTERN_ANIMATION_BINDING_DOCUMENT AnimationBindings;
+
+	if (!Load_AnimationBindings(AnimationBindings, strOutStatus))
+	{
+		return false;
+	}
+
+	VALTAN_PATTERN_SOUND_CUE_DOCUMENT Staged;
+
+	if (!Parse_Text(Text, Encounter, AnimationBindings, Staged, strOutStatus) ||
+		!Validate_CatalogAssets(Staged, strOutStatus))
+	{
+		return false;
+	}
+
+	InOutDocument = std::move(Staged);
+	InOutReceipt = std::move(StagedReceipt);
+
+	return true;
+}
+
+// 원본 바이트가 필요 없는 호출은 임시 문자열에 보관하고 저작 소스 문서와 진단만 반환한다.
+// 검증 코드 호출 위치 · VerifyAuthoringSave(ValtanPatternSoundCueDocumentContractTests.cpp).
+bool_t CValtanPatternSoundCueDocument::Load_AuthoringSource(
+	VALTAN_PATTERN_SOUND_CUE_DOCUMENT& InOutDocument, string& strOutStatus)
+{
+	string IgnoredBaselineSourceBytes;
+
+	return Load_ForAuthoring(InOutDocument, IgnoredBaselineSourceBytes, strOutStatus);
+}
+
+bool_t CValtanPatternSoundCueDocument::Load_ForAuthoring(
+	VALTAN_PATTERN_SOUND_CUE_DOCUMENT& InOutDocument, string& InOutBaselineSourceBytes, string& strOutStatus)
+{
+	string Text;
+	const std::filesystem::path Path = Resolve_Path();
+
+	// 판단 1. Parse_StorageText도 Text를 사용하므로 먼저 Read_File의 결과를 확인한다. 이 경우에는 false를 반환한다.
+	if (!Read_File(Path, Text))
+	{
+		strOutStatus = "Missing Valtan pattern Sound cue authoring source: " + Path.string();
+		return false;
+	}
+
+	VALTAN_PATTERN_SOUND_CUE_DOCUMENT Staged;
+
+	if (!Parse_StorageText(Text, Staged, strOutStatus))
+	{
+		return false;
+	}
+
+	InOutDocument = std::move(Staged);
+	InOutBaselineSourceBytes = std::move(Text);
+	strOutStatus = "Loaded all " + std::to_string(InOutDocument.Cues.size()) +
+				   " typed Valtan Sound source row(s); Publish checks resources and animation joins.";
+
+	return true;
+}
+
+// 검증 코드 호출 위치 · VerifyAuthoringSave(ValtanPatternSoundCueDocumentContractTests.cpp).
+bool_t CValtanPatternSoundCueDocument::Validate_Joined(
+	const VALTAN_PATTERN_SOUND_CUE_DOCUMENT& Document,
+	const CEncounterPatternReference& Encounter,
+	const BOSS_PATTERN_ANIMATION_BINDING_DOCUMENT& AnimationBindings,
+	const unordered_map<string, f32_t>& ClipSourceDurationSecondsByName,
+	string& strOutStatus)
+{
+	// 판단 1. 발탄 음향 문서의 버전·소유 보스와 결합 대상 정의를 대조해 실제 패턴에서 사용할 수 있는 큐인지 검사한다.
+	if (FORMAT_VERSION != Document.iFormatVersion || OWNER_ARCHETYPE_ID != Document.strOwnerArchetypeId ||
+		Document.Cues.empty() || Document.Cues.size() > MAX_CUE_COUNT)
+	{
+		strOutStatus = "Valtan pattern Sound authoring document header is invalid.";
+		return false;
+	}
+
+	VALTAN_PATTERN_SOUND_CUE_DOCUMENT Staged;
+
+	if (!Parse_AuthoringText(Serialize_Document(Document), Encounter, AnimationBindings, Staged, strOutStatus))
+	{
+		return false;
+	}
+
+	if (Staged != Document)
+	{
+		strOutStatus = "Valtan pattern Sound draft changed derived join state or canonical row order.";
+		return false;
+	}
+
+	if (!Validate_RuntimeTiming(Staged, AnimationBindings, ClipSourceDurationSecondsByName, strOutStatus))
+	{
+		return false;
+	}
+
+	strOutStatus = "Validated " + std::to_string(Document.Cues.size()) +
+				   " encounter/animation/catalog/model-timeline-joined Valtan pattern Sound cue(s).";
+
+	return true;
+}
+
+bool_t CValtanPatternSoundCueDocument::Add_AuthoringRow(
+	VALTAN_PATTERN_SOUND_CUE_DOCUMENT& InOutDocument,
+	const VALTAN_PATTERN_SOUND_CUE_ADD_ROW& Row,
+	const unordered_map<string, f32_t>& ClipSourceDurationSecondsByName,
+	VALTAN_PATTERN_SOUND_CUE_ROW_ID& InOutCreatedRowId,
+	string& strOutStatus)
+{
+	// 예외 1. 행을 추가하려는 문서가 현재 버전·소유 보스인지, 기존 큐가 있고 최대 개수 아래인지 확인한다.
+	// 예외 2. 패턴·단계·행동·클립·뱅크·이벤트 ID, ONCE/EACH_LOOP 반복과 시작 ms 중 잘못된 값이 있으면 행
+	// 추가를 거절한다.
+	if (FORMAT_VERSION != InOutDocument.iFormatVersion || OWNER_ARCHETYPE_ID != InOutDocument.strOwnerArchetypeId ||
+		InOutDocument.Cues.empty() || InOutDocument.Cues.size() >= MAX_CUE_COUNT || !Is_StableId(Row.strPatternId) ||
+		!Is_StableId(Row.strStageId) || !Is_StableId(Row.strActionId) || !Is_StableId(Row.strClipOccurrenceId) ||
+		!Is_StableId(Row.strSoundBank) || !Is_StableId(Row.strSoundEvent) ||
+		(Row.eRepeatPolicy != VALTAN_PATTERN_SOUND_REPEAT_POLICY::ONCE &&
+		 Row.eRepeatPolicy != VALTAN_PATTERN_SOUND_REPEAT_POLICY::EACH_LOOP) ||
+		Row.iStartMs > CEncounterPatternReference::MAX_STAGE_DURATION_MS)
+	{
+		strOutStatus = "Valtan pattern Sound Add Row request is invalid.";
+		return false;
+	}
+
+	CEncounterPatternReference Encounter;
+	BOSS_PATTERN_ANIMATION_BINDING_DOCUMENT AnimationBindings;
+
+	if (!Load_EncounterReference(Encounter, strOutStatus) || !Load_AnimationBindings(AnimationBindings, strOutStatus))
+	{
+		return false;
+	}
+
+	VALTAN_PATTERN_SOUND_CUE_DOCUMENT VerifiedCurrent;
+
+	if (!Parse_AuthoringText(
+			Serialize_Document(InOutDocument),
+			Encounter,
+			AnimationBindings,
+			VerifiedCurrent,
+			strOutStatus))
+	{
+		strOutStatus = "Valtan pattern Sound Add Row requires a valid staged document: " + strOutStatus;
+		return false;
+	}
+
+	VALTAN_PATTERN_SOUND_CUE_ROW_ID CreatedRowId;
+
+	if (!Allocate_AuthoringRowId(VerifiedCurrent, Row.strClipOccurrenceId, CreatedRowId, strOutStatus))
+	{
+		return false;
+	}
+
+	VALTAN_PATTERN_SOUND_CUE Added;
+	Added.strBindingId = CreatedRowId.strBindingId;
+	Added.strOccurrenceId = CreatedRowId.strOccurrenceId;
+	Added.strPatternId = Row.strPatternId;
+	Added.strStageId = Row.strStageId;
+	Added.strActionId = Row.strActionId;
+	Added.strClipOccurrenceId = Row.strClipOccurrenceId;
+	Added.strSoundBank = Row.strSoundBank;
+	Added.strSoundEvent = Row.strSoundEvent;
+	Added.eRepeatPolicy = Row.eRepeatPolicy;
+	Added.iStartMs = Row.iStartMs;
+	Added.bHasPlaybackOffset = Row.bHasPlaybackOffset;
+	Added.iPlaybackOffsetMs = Row.iPlaybackOffsetMs;
+	Added.bHasPlaybackDuration = Row.bHasPlaybackDuration;
+	Added.iPlaybackDurationMs = Row.iPlaybackDurationMs;
+
+	VALTAN_PATTERN_SOUND_CUE_DOCUMENT Candidate = VerifiedCurrent;
+	Candidate.Cues.push_back(std::move(Added));
+	VALTAN_PATTERN_SOUND_CUE_DOCUMENT VerifiedCandidate;
+
+	if (!Parse_AuthoringText(
+			Serialize_Document(Candidate),
+			Encounter,
+			AnimationBindings,
+			VerifiedCandidate,
+			strOutStatus) ||
+		VerifiedCandidate.Cues.size() != VerifiedCurrent.Cues.size() + 1u)
+	{
+		return false;
+	}
+
+	const auto Created = std::find_if(
+		VerifiedCandidate.Cues.begin(),
+		VerifiedCandidate.Cues.end(),
+		[&CreatedRowId](const auto& Cue)
+		{
+			return Cue.strBindingId == CreatedRowId.strBindingId && Cue.strOccurrenceId == CreatedRowId.strOccurrenceId;
+		});
+
+	// 판단 2. VerifiedCandidate.Cues의 끝 반복자는 유효한 원소가 아니므로 조회 실패를 역참조보다 먼저 처리한다.
+	if (VerifiedCandidate.Cues.end() == Created)
+	{
+		strOutStatus = "Valtan pattern Sound Add Row lost its deterministic stable identity.";
+		return false;
+	}
+
+	VALTAN_PATTERN_SOUND_CUE_DOCUMENT StrongAdded;
+	StrongAdded.iFormatVersion = VerifiedCandidate.iFormatVersion;
+	StrongAdded.strOwnerArchetypeId = VerifiedCandidate.strOwnerArchetypeId;
+	StrongAdded.Cues.push_back(*Created);
+
+	if (!Validate_RuntimeTiming(StrongAdded, AnimationBindings, ClipSourceDurationSecondsByName, strOutStatus))
+	{
+		return false;
+	}
+
+	InOutDocument = std::move(VerifiedCandidate);
+	InOutCreatedRowId = std::move(CreatedRowId);
+	strOutStatus = "Added one strongly joined Valtan pattern Sound authoring row.";
+
+	return true;
+}
+
+bool_t CValtanPatternSoundCueDocument::Remove_AuthoringRow(
+	VALTAN_PATTERN_SOUND_CUE_DOCUMENT& InOutDocument,
+	const VALTAN_PATTERN_SOUND_CUE_ROW_ID& RowId,
+	string& strOutStatus)
+{
+	// 판단 1. 문서와 실행 객체를 다시 연결할 때 사용할 식별자인지 검사한다. 검증을 통과한 ID만 다음 단계에 넘긴다.
+	if (!Is_StableId(RowId.strBindingId) || !Is_StableId(RowId.strOccurrenceId) || InOutDocument.Cues.size() <= 1u)
+	{
+		strOutStatus = "Valtan pattern Sound Remove Row key is invalid.";
+		return false;
+	}
+
+	size_t iExactIndex = InOutDocument.Cues.size();
+	size_t iExactCount = 0u;
+	bool_t bPartialIdentityMatch = false;
+
+	for (size_t i = 0u; i < InOutDocument.Cues.size(); ++i)
+	{
+		const VALTAN_PATTERN_SOUND_CUE& Cue = InOutDocument.Cues[i];
+		const bool_t bBindingMatch = Cue.strBindingId == RowId.strBindingId;
+		const bool_t bOccurrenceMatch = Cue.strOccurrenceId == RowId.strOccurrenceId;
+
+		if (bBindingMatch && bOccurrenceMatch)
+		{
+			iExactIndex = i;
+			++iExactCount;
+		}
+		else if (bBindingMatch || bOccurrenceMatch)
+		{
+			bPartialIdentityMatch = true;
+		}
+	}
+
+	if (1u != iExactCount || bPartialIdentityMatch)
+	{
+		strOutStatus = "Valtan pattern Sound Remove Row did not resolve one exact stable row.";
+		return false;
+	}
+
+	VALTAN_PATTERN_SOUND_CUE_DOCUMENT Staged = InOutDocument;
+	Staged.Cues.erase(Staged.Cues.begin() + iExactIndex);
+	InOutDocument = std::move(Staged);
+	strOutStatus = "Removed one exact Valtan pattern Sound authoring row.";
+
+	return true;
+}
+
+// 저장 트랜잭션에서 검증된 후보를 최종 파일에 기록할 텍스트로 직렬화한다.
+bool_t CValtanPatternSoundCueDocument::Serialize_TransactionCandidate(
+	const VALTAN_PATTERN_SOUND_CUE_DOCUMENT& Document, string& strOutSerialized, string& strOutStatus)
+{
+	strOutSerialized.clear();
+
+	if (1u != Document.iFormatVersion || "BOSS_VALTAN" != Document.strOwnerArchetypeId || Document.Cues.size() > 1024u)
+	{
+		strOutStatus = "Pattern Sound transaction candidate has an invalid owner header or cue count.";
+		return false;
+	}
+
+	for (const VALTAN_PATTERN_SOUND_CUE& Cue : Document.Cues)
+	{
+		// 판단 1. 저장 후보의 바인딩·발생·패턴·단계·클립·음원 ID가 안정적이어야 각 행을 다시 연결할 수 있다.
+		// 예외 2. 선택 재생 오프셋·길이의 존재 표기와 수치, 반복 정책이 어긋나면 직렬화를 중단한다. 잘못된 행을 기본 사운드로
+		// 내보내지 않는다.
+		if (!Is_StableId(Cue.strBindingId) || !Is_StableId(Cue.strOccurrenceId) || !Is_StableId(Cue.strPatternId) ||
+			!Is_StableId(Cue.strStageId) || !Is_StableId(Cue.strActionId) || !Is_StableId(Cue.strClipOccurrenceId) ||
+			Cue.strSoundBank.empty() || Cue.strSoundEvent.empty() ||
+			(Cue.bHasPlaybackOffset && Cue.iPlaybackOffsetMs > 600000u) ||
+			(Cue.bHasPlaybackDuration && (!Cue.iPlaybackDurationMs || Cue.iPlaybackDurationMs > 600000u)) ||
+			(Cue.eRepeatPolicy != VALTAN_PATTERN_SOUND_REPEAT_POLICY::ONCE &&
+			 Cue.eRepeatPolicy != VALTAN_PATTERN_SOUND_REPEAT_POLICY::EACH_LOOP))
+		{
+			strOutStatus = "Pattern Sound transaction candidate contains an invalid typed cue row.";
+			return false;
+		}
+	}
+
+	const string Serialized = Serialize_Document(Document);
+	size_t iDeclaredCues = 0u;
+
+	if (!Count_DeclaredCues(Serialized, iDeclaredCues) || iDeclaredCues != Document.Cues.size())
+	{
+		strOutStatus = "Pattern Sound transaction candidate failed strict serialization verification.";
+		return false;
+	}
+
+	strOutSerialized = Serialized;
+	strOutStatus = "Prepared Pattern Sound candidate bytes for the Composition transaction.";
+
+	return true;
+}
+
+// 원본·의존성을 재검사하고 임시본을 준비해 사운드 큐 저작 파일을 원자적으로 교체한다.
+bool_t CValtanPatternSoundCueDocument::Save_Atomic(
+	const VALTAN_PATTERN_SOUND_CUE_DOCUMENT& Document,
+	const unordered_map<string, f32_t>& ClipSourceDurationSecondsByName,
+	string& InOutBaselineSourceBytes,
+	string& strOutStatus)
+{
+	/* Pattern Sound remains a separate typed source owner, but every saved row
+	   is joined against the canonical Encounter/Animation Product generation.
+	   Hold the established shared generation admission from the first baseline
+	   read through destination commit.  Canonical exclusive writers therefore
+	   cannot replace either dependency while this independent source stages,
+	   validates and commits; the destination mutex/CAS below still serializes
+	   concurrent Sound writers. */
+	CValtanCanonicalProductReadAdmission CanonicalAdmission;
+	VALTAN_CANONICAL_READ_DIAGNOSTIC CanonicalDiagnostic;
+
+	if (!CanonicalAdmission.Acquire(CanonicalDiagnostic))
+	{
+		strOutStatus =
+			"Valtan pattern Sound Save could not join canonical dependency-generation admission; source and draft were preserved: " +
+			CanonicalDiagnostic.strStatus;
+		return false;
+	}
+
+	const std::filesystem::path Destination = Resolve_Path();
+	string PreviousBytes;
+
+	if (Destination.empty() || InOutBaselineSourceBytes.empty() || !Read_File(Destination, PreviousBytes) ||
+		PreviousBytes != InOutBaselineSourceBytes)
+	{
+		strOutStatus = "Valtan pattern Sound source no longer matches the authoring baseline; reload before saving.";
+		return false;
+	}
+
+	array<SOUND_JOINED_OWNER_SOURCE_SNAPSHOT, 2u> DependencySnapshots = {
+		SOUND_JOINED_OWNER_SOURCE_SNAPSHOT{Resolve_EncounterPath(), {}},
+		SOUND_JOINED_OWNER_SOURCE_SNAPSHOT{CValtanPatternAnimationBindingDocument::Resolve_Path("Valtan"), {}}};
+
+	if (DependencySnapshots[0u].Path.empty() || DependencySnapshots[1u].Path.empty() ||
+		!Read_File(DependencySnapshots[0u].Path, DependencySnapshots[0u].SourceBytes) ||
+		!Read_File(DependencySnapshots[1u].Path, DependencySnapshots[1u].SourceBytes))
+	{
+		strOutStatus = "Valtan pattern Sound Save could not snapshot exact Encounter/Animation dependency bytes.";
+		return false;
+	}
+
+	CEncounterPatternReference Encounter;
+
+	if (!Encounter.Load(DependencySnapshots[0u].Path, strOutStatus))
+	{
+		return false;
+	}
+
+	string EncounterBytesAfterLoad;
+
+	if (!Read_File(DependencySnapshots[0u].Path, EncounterBytesAfterLoad) ||
+		EncounterBytesAfterLoad != DependencySnapshots[0u].SourceBytes)
+	{
+		strOutStatus = "Valtan pattern Sound Save rejected an Encounter dependency that changed during preflight.";
+		return false;
+	}
+
+	BOSS_PATTERN_ANIMATION_BINDING_DOCUMENT AnimationBindings;
+
+	// 판단 1. Parse_AuthoringText도 AnimationBindings를 사용하므로 먼저 Parse_AnimationBindings의 결과를 확인한다. 이 경우에는
+	// false를 반환한다.
+	if (!Parse_AnimationBindings(DependencySnapshots[1u].SourceBytes, AnimationBindings, strOutStatus))
+	{
+		return false;
+	}
+
+	VALTAN_PATTERN_SOUND_CUE_DOCUMENT Current;
+
+	if (!Parse_AuthoringText(PreviousBytes, Encounter, AnimationBindings, Current, strOutStatus) ||
+		!Validate_InventoryTransition(
+			Current,
+			Document,
+			AnimationBindings,
+			ClipSourceDurationSecondsByName,
+			strOutStatus))
+	{
+		return false;
+	}
+
+	const string Serialized = Serialize_Document(Document);
+	VALTAN_PATTERN_SOUND_CUE_DOCUMENT VerifiedSerialization;
+
+	if (!Parse_AuthoringText(Serialized, Encounter, AnimationBindings, VerifiedSerialization, strOutStatus) ||
+		VerifiedSerialization != Document)
+	{
+		strOutStatus = "Valtan pattern Sound serialization failed strict joined verification: " + strOutStatus;
+		return false;
+	}
+
+	if (!Validate_ChangedRuntimeTiming(
+			Current,
+			VerifiedSerialization,
+			AnimationBindings,
+			ClipSourceDurationSecondsByName,
+			strOutStatus))
+	{
+		return false;
+	}
+
+	error_code DirectoryError;
+	std::filesystem::create_directories(Destination.parent_path(), DirectoryError);
+
+	if (DirectoryError)
+	{
+		strOutStatus = "Could not create the Valtan pattern Sound authoring directory: " + DirectoryError.message();
+		return false;
+	}
+
+	const std::filesystem::path Temporary = Make_TemporaryPath(Destination);
+
+	if (!Write_DurableFile(Temporary, Serialized, strOutStatus))
+	{
+		return false;
+	}
+
+	string TemporaryBytes;
+	VALTAN_PATTERN_SOUND_CUE_DOCUMENT Reparsed;
+
+	if (!Read_File(Temporary, TemporaryBytes) || TemporaryBytes != Serialized ||
+		!Parse_AuthoringText(TemporaryBytes, Encounter, AnimationBindings, Reparsed, strOutStatus) ||
+		Reparsed != Document ||
+		!Validate_InventoryTransition(
+			Current,
+			Reparsed,
+			AnimationBindings,
+			ClipSourceDurationSecondsByName,
+			strOutStatus) ||
+		!Validate_ChangedRuntimeTiming(
+			Current,
+			Reparsed,
+			AnimationBindings,
+			ClipSourceDurationSecondsByName,
+			strOutStatus))
+	{
+		Remove_Temporary(Temporary);
+		strOutStatus = "Valtan pattern Sound sibling temp failed strict reload verification: " + strOutStatus;
+		return false;
+	}
+
+#if defined(LOSTARK_VALTAN_TEST_SERVICE_HARNESS)
+	Invoke_SoundDependencyPrecommitMutationTestHook();
+#endif
+	SOUND_JOINED_OWNER_COMMIT_GUARD CommitGuard;
+
+	if (!CommitGuard.Lock_AndVerify(DependencySnapshots, Destination, InOutBaselineSourceBytes, strOutStatus))
+	{
+		Remove_Temporary(Temporary);
+		return false;
+	}
+
+	VALTAN_CANONICAL_READ_DIAGNOSTIC CommitDiagnostic;
+
+	if (!CanonicalAdmission.Validate_StillCurrent(CommitDiagnostic))
+	{
+		Remove_Temporary(Temporary);
+		strOutStatus =
+			"Valtan pattern Sound Save lost canonical dependency-generation admission before destination commit; previous source preserved: " +
+			CommitDiagnostic.strStatus;
+		return false;
+	}
+
+	if (!Commit_Temporary(Destination, Temporary))
+	{
+		const DWORD Error = GetLastError();
+
+		Remove_Temporary(Temporary);
+		strOutStatus = "Could not atomically replace the Valtan pattern Sound source (Win32 " + std::to_string(Error) +
+					   "); previous source preserved.";
+		return false;
+	}
+
+	InOutBaselineSourceBytes = Serialized;
+	strOutStatus = "Saved " + std::to_string(Document.Cues.size()) +
+				   " identity-preserving Valtan pattern Sound cue(s) and advanced the authoring baseline.";
+
+	return true;
+}
+NS_END

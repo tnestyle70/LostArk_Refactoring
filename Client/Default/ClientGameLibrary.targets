@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <!-- The VC project owns per-source flags, PCH and shader deployment. Both entry points
+       link the same archive; only objects referenced by their host are pulled into the EXE. -->
+  <PropertyGroup>
+    <ClientGameLibrary>$(IntDir)ClientGame.lib</ClientGameLibrary>
+    <ClientGameLibraryComplete>$(IntDir)ClientGame.complete</ClientGameLibraryComplete>
+    <ClientGameLibraryRules>$(MSBuildThisFileFullPath)</ClientGameLibraryRules>
+  </PropertyGroup>
+  <Target Name="CollectClientGameObjects" DependsOnTargets="ComputeCLOutputs">
+    <ItemGroup>
+      <ClientGameObject Include="@(Obj)" Exclude="$(IntDir)Client.obj" />
+    </ItemGroup>
+    <WriteLinesToFile File="$(IntDir)ClientGame.inputs" Lines="@(ClientGameObject->'%(FullPath)')"
+                      Overwrite="true" WriteOnlyWhenDifferent="true" />
+  </Target>
+  <Target Name="BuildClientGameLibrary" DependsOnTargets="CollectClientGameObjects"
+          Inputs="@(ClientGameObject);$(IntDir)ClientGame.inputs;$(ClientGameLibraryRules)"
+          Outputs="$(ClientGameLibrary);$(ClientGameLibraryComplete)">
+    <!-- LIB가 공간 부족이나 중단으로 출력 일부만 쓴 경우 다음 Build가 그 파일을 재사용하지 않게 한다. -->
+    <Delete Files="$(ClientGameLibraryComplete)" />
+    <LIB Sources="@(ClientGameObject)" OutputFile="$(ClientGameLibrary)" SuppressStartupBanner="true"
+         LinkTimeCodeGeneration="$(WholeProgramOptimization)" TargetMachine="MachineX64"
+         ToolExe="$(LIBToolExe)" ToolPath="$(LIBToolPath)" ToolArchitecture="$(VCToolArchitecture)" />
+    <Touch Files="$(ClientGameLibraryComplete)" AlwaysCreate="true" />
+    <OnError ExecuteTargets="DiscardIncompleteClientGameLibrary" />
+  </Target>
+  <Target Name="DiscardIncompleteClientGameLibrary">
+    <Delete Files="$(ClientGameLibrary);$(ClientGameLibraryComplete)" />
+  </Target>
+  <Target Name="LinkClientGameLibrary" AfterTargets="ComputeCLGeneratedLinkInputs"
+          DependsOnTargets="BuildClientGameLibrary" Condition="'$(Platform)'=='x64'">
+    <ItemGroup>
+      <Link Remove="@(ClientGameObject)" />
+      <Link Include="$(ClientGameLibrary)" />
+      <FileWrites Include="$(ClientGameLibrary);$(ClientGameLibraryComplete);$(IntDir)ClientGame.inputs" />
+    </ItemGroup>
+  </Target>
+</Project>
